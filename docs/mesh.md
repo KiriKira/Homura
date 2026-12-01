@@ -2,7 +2,7 @@
 
 > **0.4.0 起**：网关已改名 Homura，SIP/RTP/SRTP/STUN 代码全部移除，通话只走服务器 HTTPS 呼叫控制与 WebRTC。本文中有关 SIP、Asterisk、ARI 的内容是历史记录。
 
-总体设计见 server 仓库 [docs/mesh.md](https://github.com/KiriKira/gsm2sip-server/blob/main/docs/mesh.md)。本文只说明旧手机一侧的实现。
+总体设计见 server 仓库 [docs/mesh.md](https://github.com/KiriKira/gsm2sip-server/blob/main/docs/mesh.md)。本文只说明 Homura 一侧的实现。
 
 ## 主节点与其他节点
 
@@ -28,15 +28,15 @@
   向每个节点登记 RTC 能力；不再开通或注册 SIP 端点。
 - **来电**：GSM 来电同时在每个就绪、已绑定该 SIM 的节点上创建同一 `call_id` 的来电（各带该节点的
   SIM revision）。某个节点创建失败时跳过该节点，只要有一个节点成功就继续振铃。最先在主手机接听并接通
-  WebRTC 媒体的一路胜出：旧手机先在本地账本记录胜出节点，再通知该节点并接听 GSM；其余节点收到
+  WebRTC 媒体的一路胜出：Homura 先在本地账本记录胜出节点，再通知该节点并接听 GSM；其余节点收到
   `answered_elsewhere`。
 - **去电**：任一节点授权的去电都会被接受；节点授权的 revision 必须等于该节点当前绑定，
   再按主节点 revision 解析同一张物理 SIM。通话账本以 `call_id` 唯一，同一通电话不会第二次拨号。
-- 无论经过几个节点，旧手机同一时间只桥接一通电话；忙时直接拒绝新的 GSM 来电。
+- 无论经过几个节点，Homura 同一时间只桥接一通电话；忙时直接拒绝新的 GSM 来电。
 
 ## 一次加入多个节点
 
-设置页之外，旧手机也接受 `mahogsm://join?v=2&n=...` 链接（服务器上 `mahogsm-admin join create` 生成，
+设置页之外，Homura 也接受 `mahogsm://join?v=2&n=...` 链接（服务器上 `mahogsm-admin join create` 生成，
 相机扫码打开；主手机扫同一个码）。未配对时与第一个服务器配对（随后照常确认 SIM），其余加为其他节点；
 已配对时全部加为其他节点。加入时立即记下该节点支持的扩展，第一次心跳就上报安装 ID，主手机随后即可添加
 该节点。“其他节点”列表显示每个节点的同步状态。
@@ -47,6 +47,6 @@ Magisk 模块已安装（应用持有模块授予的 `CAPTURE_AUDIO_OUTPUT`）�
 ## 当前限制
 
 - 其他节点目前只走 HTTPS 轮询（与控制循环同周期，约 30 秒）；主节点仍有 WSS 唤醒。
-- 来电在每个节点各创建一路；主手机与旧手机都需能访问该节点的 HTTPS 与 TURN 端口。
+- 来电在每个节点各创建一路；Madoka 与 Homura 都需能访问该节点的 HTTPS 与 TURN 端口。
 - 节点地址推荐 HTTPS，也接受 `http://`（含加入链接），仅应在可信局域网或 Tailscale 内使用。
 - 移除节点后，尚未上传到该节点的副本保留在本地，不会转给其他节点（其他节点已各有一份）。

@@ -12,7 +12,7 @@
 
 本次两端采用原生 Kotlin Views + **Material 3 Expressive**，依赖 Material Components **1.14.0**（实施时核对 Google Maven 的最新稳定版），使用 `Theme.Material3Expressive.DayNight.NoActionBar`。支持明暗主题、Android 12+ 动态取色，较早系统使用语义色板。Material 卡片、按钮、输入框、对话框及线路选择保留现有明确选卡、草稿与安全重试语义。按窗口宽度控制内容和系统栏/键盘 insets，不以机型判断布局。
 
-构建使用 compileSdk 35、AGP 8.7.2、Kotlin 2.1.20、Gradle 8.9；minSdk 26、targetSdk 34。升级编译 SDK 用于满足新组件依赖，不把旧手机按型号排除。Compose 并非采用 Material 3 的必要条件；当前在现有 Views 上实现该设计体系。
+构建使用 compileSdk 35、AGP 8.7.2、Kotlin 2.1.20、Gradle 8.9；minSdk 26、targetSdk 34。升级编译 SDK 用于满足新组件依赖，不按型号排除较旧的设备。Compose 并非采用 Material 3 的必要条件；当前在现有 Views 上实现该设计体系。
 
 ## 后台同步与操作入口
 
@@ -32,7 +32,7 @@ WSS `/v1/ws` 只接收 `sync_required` 提示，不承载短信正文、执行�
 
 0.4 起通话只使用服务器呼叫控制与 WebRTC；主机的 self-managed Telecom、CallStyle 通知与通话前台服务保留，实现状态见[三端实施状态](implementation-state.md)。实际通话使用对应 Telecom/phoneCall 与麦克风权限；不使用空闲 microphone/phoneCall FGS 保活，也不开机录音。WSS 连通或进程常驻不能作为来电验收依据。
 
-旧手机不使用 FCM：语音运行时常驻前台服务，命令与来电走 HTTPS 轮询与 WSS 唤醒。0.4.1 起 FCM 只用于唤醒主手机（Madoka），见主机仓库同名文档。两台真机仍需测试熄屏、Doze、重启、Wi-Fi/移动网络切换、通知拒绝、用户停止以及两卡短信；本机测试不能证明真实锁屏来电及时性。
+Homura 不使用 FCM：语音运行时常驻前台服务，命令与来电走 HTTPS 轮询与 WSS 唤醒。0.4.1 起 FCM 只用于唤醒主手机（Madoka），见主机仓库同名文档。两台真机仍需测试熄屏、Doze、重启、Wi-Fi/移动网络切换、通知拒绝、用户停止以及两卡短信；本机测试不能证明真实锁屏来电及时性。
 
 ## 官方依据
 

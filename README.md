@@ -2,7 +2,7 @@
   <img src="icon.png" width="112" alt="Homura">
 </p>
 <h1 align="center">Homura</h1>
-<p align="center"><b>让插着 SIM 卡的备用机，安安静静地把电话和短信转发出去。</b></p>
+<p align="center"><b>让插着 SIM 卡的 SIM 网关手机，安安静静地把电话和短信转发出去。</b></p>
 <p align="center">
   <a href="https://github.com/KiriKira/Homura/releases">下载 APK</a> ·
   <a href="#-初次连接">快速连接</a> ·
@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License">
 </p>
 
-**Homura** 装在插有实体 SIM 卡的备用机上。它负责守住移动网络，把收到的短信和来电通过自建服务端（[SoulGem](https://github.com/KiriKira/SoulGem) / [GriefSeed](https://github.com/KiriKira/GriefSeed)）实时转给你的主力手机 [Madoka](https://github.com/KiriKira/Madoka)，并代为发短信或拨打电话。
+**Homura** 装在插有实体 SIM 卡的 SIM 网关手机上。它负责守住移动网络，把收到的短信和来电通过自建服务端（[SoulGem](https://github.com/KiriKira/SoulGem) / [GriefSeed](https://github.com/KiriKira/GriefSeed)）实时转给你的主力手机 [Madoka](https://github.com/KiriKira/Madoka)，并代为发短信或拨打电话。
 
 ## ✨ 两种模式，按需开启
 
