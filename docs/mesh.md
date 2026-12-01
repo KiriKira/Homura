@@ -50,3 +50,11 @@ Magisk 模块已安装（应用持有模块授予的 `CAPTURE_AUDIO_OUTPUT`）�
 - 来电在每个节点各创建一路；Madoka 与 Homura 都需能访问该节点的 HTTPS 与 TURN 端口。
 - 节点地址推荐 HTTPS，也接受 `http://`（含加入链接），仅应在可信局域网或 Tailscale 内使用。
 - 移除节点后，尚未上传到该节点的副本保留在本地，不会转给其他节点（其他节点已各有一份）。
+
+## 远程重新配对（node_pairing_v1）
+
+Madoka 丢失某个节点的配对时，可经另一个仍可用的节点请 Homura 代为在该节点上生成 client 配对码。
+Homura 在命令轮询时（WebSocket 唤醒或每轮控制循环）读取请求，按目标节点的 `node_id`（其次按地址）
+在自己的主配对与其他节点中找到它，用自己在该节点上的网关凭据调用 `POST /pairings/client-code`，
+再把配对码封装给 Madoka 的一次性公钥后回传；中转节点只看到密文。此功能始终开启，因为 Homura
+通常无人值守。每次生成都会写入日志并发一条静默通知。格式与限制见 SoulGem 的 `docs/mesh.md`。
