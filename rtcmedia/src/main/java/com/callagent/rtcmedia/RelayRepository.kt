@@ -38,6 +38,14 @@ object RelayRepository {
         items.put(JSONObject().put("id",id).put("name",name.take(80)).put("type","node").put("enabled",true));save(context,items)
     }
     fun retainNodes(ids:Set<String>){nodeProviders.keys.retainAll(ids);cache.keys.filter{it.startsWith("node-")&&it !in ids}.forEach(cache::remove)}
+    /** A node the user removed: drop its saved relay entry as well, which retainNodes keeps
+     * because it can run before the node list is known and would lose the user's settings. */
+    @Synchronized fun forgetNode(context:Context,id:String){
+        nodeProviders.remove(id);cache.remove(id)
+        val items=load(context);val kept=JSONArray();var removed=false
+        for(i in 0 until items.length()){val item=items.getJSONObject(i);if(item.optString("id")==id&&item.optString("type")=="node")removed=true else kept.put(item)}
+        if(removed){save(context,kept);revision.incrementAndGet()}
+    }
     private val revision=java.util.concurrent.atomic.AtomicLong()
     fun observeNode(context:Context,id:String,name:String){runCatching{rememberNode(context,id,name)}}
     fun nodePolicy(context:Context,id:String?):Pair<Boolean,Boolean> {

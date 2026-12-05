@@ -216,5 +216,7 @@ object MeshPairing {
         com.callagent.rtcmedia.NodeControlSocket.unlisten("homura-mesh-"+gatewayId)
         database.removeMeshNode(gatewayId)
         vault.clear(app)
+        // Its TURN entry was saved apart from the node; without this it stayed listed for good.
+        runCatching { com.callagent.rtcmedia.RelayRepository.forgetNode(app, "node-$gatewayId") }
     }
 }
