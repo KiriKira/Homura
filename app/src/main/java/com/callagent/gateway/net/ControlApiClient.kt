@@ -43,6 +43,13 @@ data class HeartbeatResult(
     val extensions: Set<String> = emptySet()
 )
 data class ServerSimSnapshot(val mappingRevision: Long, val simIds: Set<String>)
+data class NodePairingRequest(
+    val requestId: String,
+    val targetUrl: String,
+    val targetNodeId: String?,
+    val clientKey: String,
+    val clientName: String
+)
 
 class ControlApiException(
     val code: String,
@@ -127,6 +134,43 @@ class ControlApiClient(
         com.callagent.rtcmedia.NodeControlSocket.observed(base,(0 until list.length()).map(list::getString).toSet()+if(data.optBoolean("ice_servers_v1"))setOf("ice_servers_v1")else emptySet())
     }
     fun controlSocketAdvertised()=com.callagent.rtcmedia.NodeControlSocket.supports(base,"rtc_control_ws_v1")
+
+    /** This node's base URL, as this client reaches it. */
+    val controlBaseUrl: String get() = base
+
+    /** Re-pairing requests of the owner's phones waiting for this gateway on this node (node_pairing_v1). */
+    fun nodePairingRequests(): List<NodePairingRequest> {
+        val gatewayId = sessionOrThrow().gatewayId
+        val items = request("GET", "/v1/gateways/$gatewayId/node-pairing-requests", expectedGatewayId = gatewayId)
+            .optJSONArray("items") ?: JSONArray()
+        return (0 until items.length()).mapNotNull { index ->
+            val item = items.optJSONObject(index) ?: return@mapNotNull null
+            val id = item.optString("request_id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            NodePairingRequest(
+                requestId = id,
+                targetUrl = item.optString("target_url"),
+                targetNodeId = if (item.isNull("target_node_id")) null else item.optString("target_node_id").takeIf { it.isNotBlank() },
+                clientKey = item.optString("client_key"),
+                clientName = item.optString("client_name").ifBlank { "Madoka" }
+            )
+        }
+    }
+
+    /** Answer a request with the sealed code, or with a failure code. */
+    fun answerNodePairingRequest(requestId: String, sealedCode: String? = null, failure: String? = null) {
+        val gatewayId = sessionOrThrow().gatewayId
+        val body = JSONObject().apply {
+            sealedCode?.let { put("sealed_code", it) }
+            failure?.let { put("failure", it) }
+        }
+        request("POST", "/v1/gateways/$gatewayId/node-pairing-requests/$requestId/result", body, expectedGatewayId = gatewayId)
+    }
+
+    /** Mint a one-time client pairing code for this gateway's owner on this node. */
+    fun mintClientPairingCode(): JSONObject {
+        val gatewayId = sessionOrThrow().gatewayId
+        return request("POST", "/v1/pairings/client-code", JSONObject(), expectedGatewayId = gatewayId)
+    }
     fun rtcControlAvailable(): Boolean = capabilityFlags().optBoolean("rtc_call_control", false)
 
     fun revoke() {

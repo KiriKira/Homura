@@ -1044,7 +1044,23 @@ class GatewayService : Service() {
         }
     }
 
+    private val nodePairing by lazy {
+        com.callagent.gateway.mesh.NodePairingResponder(this, ::broadcastLog) { clientName, host ->
+            runCatching {
+                getSystemService(NotificationManager::class.java).notify(NODE_PAIRING_NOTIFICATION_ID,
+                    Notification.Builder(this, CHANNEL_ID_QUIET)
+                        .setSmallIcon(R.drawable.ic_notif_dot)
+                        .setContentTitle("已为 $clientName 重新配对节点")
+                        .setContentText("在 $host 上生成了一次性配对码")
+                        .setAutoCancel(true)
+                        .build())
+            }
+        }
+    }
+
     private fun processCommands(client: ControlApiClient, database: GatewayDatabase) {
+        // Re-pairing requests travel with the same wake-ups as commands; they never hold commands up.
+        runCatching { nodePairing.process(client) }
         for (remote in client.listCommands()) {
             if (!database.isServingGateway(remote.gatewayId)) {
                 broadcastLog("SMS: command belongs to a previous gateway pairing; dispatch blocked")
@@ -2025,6 +2041,7 @@ class GatewayService : Service() {
 
         const val CHANNEL_ID = "gateway_channel"
         const val CHANNEL_ID_QUIET = "gateway_channel_quiet"
+        private const val NODE_PAIRING_NOTIFICATION_ID = 4107
         const val NOTIFICATION_ID = 1
         /** Same notification, silent channel — see [activeNotificationId]. */
         const val NOTIFICATION_ID_QUIET = 2
