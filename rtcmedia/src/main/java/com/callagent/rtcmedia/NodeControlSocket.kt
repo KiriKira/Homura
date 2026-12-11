@@ -34,6 +34,24 @@ object NodeControlSocket {
     private val listeners=ConcurrentHashMap<String,Pair<String,()->Unit>>()
     fun listen(base:String,owner:String,wake:()->Unit){listeners[owner]=root(base) to wake}
     fun unlisten(owner:String){listeners.remove(owner)}
+    private fun listened(key:String)=listeners.values.any{it.first==key}
+    private val sleeping=ConcurrentHashMap.newKeySet<String>()
+    /**
+     * While an idle phone relies on push to wake it, requests to [base] (its
+     * beats, capability renewals and SMS syncs) go over plain HTTPS: a socket
+     * opened for one of them would stay up for [IDLE_CLOSE_NS] and ping every
+     * 25 s, each ping waking the radio. An idle unlistened socket closes now.
+     * A listened socket is a wake channel and stays in use.
+     */
+    fun sleep(base:String,asleep:Boolean){
+        val key=root(base)
+        if(!asleep){sleeping.remove(key);return}
+        sleeping.add(key)
+        if(listened(key))return
+        // A request still waiting for its answer keeps its socket; the idle sweep closes it after.
+        links[key]?.let{if(it.idleFor()>0&&links.remove(key,it))it.close()}
+    }
+    fun asleep(base:String)=root(base) in sleeping
     fun live(base:String,token:String)=links[root(base)]?.let{it.isLive()&&it.identity==identity(token)}==true
     private fun identity(token:String)=MessageDigest.getInstance("SHA-256").digest(token.toByteArray()).joinToString(""){"%02x".format(it)}
     private fun hint(base:String){listeners.values.filter{it.first==root(base)}.forEach{runCatching(it.second)}}
@@ -51,6 +69,7 @@ object NodeControlSocket {
         if(limited(base,path,body))throw MediaApiException(429,"RATE_LIMITED")
         if(!supports(base,"rtc_control_ws_v1")||!path.matches(Regex("/(auth/(refresh|revoke)|gateways(/[A-Za-z0-9_-]+/(heartbeat|sims|sim-bindings|events:batch|commands(/[A-Za-z0-9_-]+/claim)?))?|clients|messages(/[A-Za-z0-9_-]+)?|events(/ack)?|devices/self/(rtc-capability|reception)|rtc/(control/(capability|calls(/[A-Za-z0-9_-]+(/operations)?)?|incoming(-policy)?)|legs/[A-Za-z0-9_-]+)|calls(/[A-Za-z0-9_-]+(/media(/active)?)?)?)(\\?[^#\\s]*)?")))return null
         val key=root(base);if((retries[key]?.until?:0)>now())return null
+        if(key in sleeping&&!listened(key))return null
         val identity=MessageDigest.getInstance("SHA-256").digest(token.toByteArray()).joinToString(""){"%02x".format(it)}
         if(links.size>8){links.values.forEach{it.close()};links.clear()}
         val link=links.compute(key){_,old->if(old?.identity==identity)old else {old?.close();Link(key,token,identity)}}!!
@@ -61,7 +80,7 @@ object NodeControlSocket {
             else{if(failure.status==401){link.close();links.remove(key,link);if(path=="/auth/refresh")return null};throw failure}
         }catch(_:Exception){failed(key,link);null}
     }
-    internal fun clearForTests(){links.values.forEach{it.close()};links.clear();features.clear();retries.clear();limits.clear();listeners.clear();clock=System::nanoTime}
+    internal fun clearForTests(){links.values.forEach{it.close()};links.clear();features.clear();retries.clear();limits.clear();listeners.clear();sleeping.clear();clock=System::nanoTime}
     private fun failed(key:String,link:Link){
         link.close();links.remove(key,link)
         retries.compute(key){_,old->(old?:Retry()).apply{until=maxOf(until,now()+delay*1_000_000L);delay=(delay*2).coerceAtMost(300000)}}

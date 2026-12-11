@@ -98,6 +98,36 @@ class NodeControlSocketTest {
         }
     }
 
+    @Test fun aSleepingNodeUsesHttpsAndClosesItsIdleSocketButKeepsAWakeChannel() {
+        var time=100_000_000_000L;NodeControlSocket.clock={time}
+        MockWebServer().use{server->
+            repeat(3){server.enqueue(MockResponse().withWebSocketUpgrade(object:WebSocketListener(){
+                override fun onMessage(ws:WebSocket,text:String){val r=JSONObject(text);ws.send(JSONObject().put("version",1).put("request_id",r.getString("request_id")).put("status",200).put("body",JSONObject()).toString())}
+            }))}
+            val base=server.url("/").toString().trimEnd('/');NodeControlSocket.observed(base,setOf("rtc_control_ws_v1"))
+            assertNotNull(NodeControlSocket.request(base,"token","POST","/rtc/control/capability",JSONObject()))
+            assertEquals(1,NodeControlSocket.openLinks())
+            time+=1_000_000_000L
+            // Going to sleep closes the idle socket at once, not after the idle sweep.
+            NodeControlSocket.sleep(base+"/v1",true)
+            assertTrue(NodeControlSocket.asleep(base))
+            assertEquals(0,NodeControlSocket.openLinks())
+            // Beats and syncs while asleep fall back to HTTPS without opening a socket.
+            assertNull(NodeControlSocket.request(base,"token","POST","/rtc/control/capability",JSONObject()))
+            assertEquals(0,NodeControlSocket.openLinks());assertEquals(1,server.requestCount)
+            // A wake channel stays in use while asleep.
+            NodeControlSocket.listen(base,"wake"){}
+            assertNotNull(NodeControlSocket.request(base,"token","POST","/rtc/control/capability",JSONObject()))
+            time+=1_000_000_000L;NodeControlSocket.sleep(base,true)
+            assertEquals(1,NodeControlSocket.openLinks())
+            NodeControlSocket.unlisten("wake")
+            // Waking (a call) uses the socket again at once.
+            NodeControlSocket.sleep(base,false);assertFalse(NodeControlSocket.asleep(base))
+            assertNotNull(NodeControlSocket.request(base,"token","POST","/rtc/control/capability",JSONObject()))
+            assertEquals(2,server.requestCount)
+        }
+    }
+
     @Test fun connectionAdmissionLimitAllowsHttpLeaseFallback() {
         MockWebServer().use{server->
             server.enqueue(MockResponse().setResponseCode(429).setHeader("Retry-After","30").setBody("""{"error":{"code":"CONTROL_CONNECTION_LIMIT"}}"""))
