@@ -83,8 +83,7 @@ class RtcAudioSession(
     private var lastStats=0L
     private var lastPoll=0L
     private var generation=1
-    @Volatile private var desiredAudio=false
-    @Volatile private var desiredMute=false
+    private val media=MediaIntent(lifecycle::tryInstall,{ if(lifecycle.isClosed) null else lifecycle.get() },NativePeer::mute,NativePeer::enableAudio)
     private var everConnected=false
 
     companion object {
@@ -101,8 +100,9 @@ class RtcAudioSession(
             try {
                 if(lifecycle.isClosed)return@execute
                 val native=NativePeer(context,callId,servers,pcm,::event,onDigit,{ reason -> runCatching { worker.execute { fail(reason) } }; Unit },forceRelay,relaySelection::sourcesForUrl,relaySelection.hasAdditionalSources)
-                if(!lifecycle.install(native))return@execute
-                native.mute(desiredMute);native.enableAudio(desiredAudio)
+                // Publication and replay of the latest send/mute intent are one step: a setter
+                // racing this install can no longer be overwritten by a stale replay.
+                if(!media.install(native))return@execute
                 event("native_ready elapsed_ms=${TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startedAt)}")
                 if(!gateway){
                     refresh()
@@ -233,8 +233,8 @@ class RtcAudioSession(
     /** Gateway answer SDP is durably acknowledged; cellular winner CAS may now run. */
     fun awaitNegotiated(timeoutMillis:Long):Boolean = negotiationLatch.await(timeoutMillis,TimeUnit.MILLISECONDS) && !lifecycle.isClosed
     fun awaitConnected(timeoutMillis:Long):Boolean = connectionLatch.await(timeoutMillis,TimeUnit.MILLISECONDS) && peer?.isConnected==true && !lifecycle.isClosed
-    fun enableAudio(enabled:Boolean){desiredAudio=enabled;if(!lifecycle.isClosed)peer?.enableAudio(enabled)}
-    fun mute(muted:Boolean){desiredMute=muted;if(!lifecycle.isClosed)peer?.mute(muted)}
+    fun enableAudio(enabled:Boolean)=media.enableAudio(enabled)
+    fun mute(muted:Boolean)=media.mute(muted)
     fun sendDtmf(digits:String){check(!lifecycle.isClosed);checkNotNull(peer).sendDtmf(digits)}
     fun markCellularActive(){
         worker.execute {
