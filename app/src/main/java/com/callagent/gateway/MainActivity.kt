@@ -58,6 +58,7 @@ import com.callagent.gateway.net.ServerMapping
 import com.callagent.gateway.service.CallLogEntry
 import com.callagent.gateway.service.CallLogStore
 import com.callagent.gateway.service.GatewayService
+import com.callagent.gateway.sim.SimAutoSync
 import com.callagent.gateway.sim.SimRegistry
 import com.callagent.gateway.sms.SmsOutbox
 import com.callagent.gateway.sms.SmsProviderRecovery
@@ -169,6 +170,8 @@ class MainActivity : AppCompatActivity() {
     private val selectedSimBindings = mutableMapOf<String, SimRegistry.SimSubscription>()
     private var pendingMappingProposal: MappingProposal? = null
     private var simProposalSubscriptions: List<SimRegistry.SimSubscription> = emptyList()
+    private var simChangeListener: SubscriptionManager.OnSubscriptionsChangedListener? = null
+    private val simChangeRunnable = Runnable { if (!isFinishing && !isDestroyed) refreshSimSummary() }
     private var controlBusy = false
     private var setupActiveSimCount = 0
     private var setupDetectedSimCount = 0
@@ -507,9 +510,9 @@ class MainActivity : AppCompatActivity() {
         content.addView(turnRelayTile())
 
         content.addView(GatewayUi.groupHeader(this, "SIM 卡"))
-        content.addView(body("SIM 身份由服务器分配。每张卡只有在这里核对卡槽并确认后才会启用；ICCID 与 IMSI 不会上传。"))
+        content.addView(body("SIM 身份由服务器分配。插卡、拔卡或换卡后，打开 Homura 即自动同步并按卡槽启用；ICCID 与 IMSI 不会上传。"))
         simProposeTile = GatewayUi.tile(this, GatewayUi.Position.SINGLE, "同步 SIM 列表",
-            summary = "读取本机 SIM，向服务器申请 SIM 身份", icon = R.drawable.ic_ui_sim,
+            summary = "读取本机 SIM，向服务器申请并确认 SIM 身份", icon = R.drawable.ic_ui_sim,
             trailing = GatewayUi.chevron(this), onClick = { proposeSimBindings() }).apply { id = R.id.btnSimPropose }
         content.addView(simProposeTile)
         simStatus = body("").apply { id = R.id.tvSimStatus; visibility = View.GONE }
@@ -909,6 +912,7 @@ class MainActivity : AppCompatActivity() {
         netRunnable.run()
         refreshBackgroundStatus()
         refreshSimSummary()
+        watchSimChanges()
 
         // Ask the service where it is.  Status is only pushed on change, so
         // opening the app onto an already-running gateway would otherwise show
@@ -922,7 +926,31 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         mainHandler.removeCallbacks(callTimerRunnable)
         mainHandler.removeCallbacks(netRunnable)
+        mainHandler.removeCallbacks(simChangeRunnable)
         unregisterReceiver(statusReceiver)
+        simChangeListener?.let { listener ->
+            runCatching { getSystemService(SubscriptionManager::class.java)?.removeOnSubscriptionsChangedListener(listener) }
+        }
+        simChangeListener = null
+    }
+
+    /**
+     * Watches for cards being inserted or removed while Homura is open. A
+     * tray with two cards reports them one after the other, so wait for the
+     * list to settle before syncing.
+     */
+    private fun watchSimChanges() {
+        if (simChangeListener != null) return
+        val listener = object : SubscriptionManager.OnSubscriptionsChangedListener() {
+            override fun onSubscriptionsChanged() {
+                mainHandler.removeCallbacks(simChangeRunnable)
+                mainHandler.postDelayed(simChangeRunnable, SIM_CHANGE_SETTLE_MILLIS)
+            }
+        }
+        val registered = runCatching {
+            getSystemService(SubscriptionManager::class.java)?.addOnSubscriptionsChangedListener(listener) != null
+        }.getOrDefault(false)
+        if (registered) simChangeListener = listener
     }
 
     // ── Status page ──────────────────────────────────────
@@ -1520,11 +1548,26 @@ class MainActivity : AppCompatActivity() {
             if (carrier.isBlank()) slot else "$slot · $carrier"
         }
         setupDetectedSimCount = subscriptions.size
-        setupActiveSimCount = runCatching {
-            SimRegistry.snapshot(this).mappings.count { it.identityState != SimRegistry.IdentityState.UNVERIFIED }
-        }.getOrDefault(0)
+        val registry = runCatching { SimRegistry.snapshot(this) }.getOrNull()
+        setupActiveSimCount = registry?.mappings?.count { it.identityState != SimRegistry.IdentityState.UNVERIFIED } ?: 0
         simSummary.text = "检测到 ${subscriptions.size} 张（${labels.joinToString("，")}）· 已绑定 $setupActiveSimCount 张"
         refreshSetupChecklist()
+        registry?.let(::autoSyncSimsIfChanged)
+    }
+
+    /**
+     * Sync and confirm the SIM list by itself once the cards in this phone
+     * differ from the bound ones: inserting, removing or swapping a card then
+     * needs no taps. Runs only while this screen is in front, and once per set
+     * of cards, so a failure waits for the user instead of retrying in a loop.
+     */
+    private fun autoSyncSimsIfChanged(snapshot: SimRegistry.SimRegistrySnapshot) {
+        if (controlBusy || CredentialStore.load(this) == null || !SimAutoSync.needsSync(snapshot)) return
+        val key = "${snapshot.ownerGatewayId}|${SimAutoSync.configurationKey(snapshot)}"
+        if (key == lastAutoSimSyncKey) return
+        lastAutoSimSyncKey = key
+        appendLog("检测到 SIM 卡变化，正在自动同步")
+        proposeSimBindings(automatic = true)
     }
 
     // ── Records page ─────────────────────────────────────
@@ -1951,8 +1994,8 @@ class MainActivity : AppCompatActivity() {
                     pairingFormOpen = false
                     setControlBusy(false, "$PAIRED_STATUS_PREFIX ${result.gatewayId.take(8)}… · ${backgroundSyncLabel()}")
                     val message = when {
-                        syncStarted -> "已配对。请核对并确认本地 SIM 插槽。"
-                        !syncEnabled -> "已配对，后台同步仍暂停。请在设置中启用后台运行，再确认本地 SIM 插槽。"
+                        syncStarted -> "已配对，正在同步本机 SIM。"
+                        !syncEnabled -> "已配对，后台同步仍暂停。请在设置中启用后台运行。"
                         else -> "已配对，但后台服务未能启动。请查看后台状态后重试。"
                     }
                     Toast.makeText(this, message, Toast.LENGTH_LONG).show()
@@ -1978,7 +2021,7 @@ class MainActivity : AppCompatActivity() {
 
     // ── SIM binding ──────────────────────────────────────
 
-    private fun proposeSimBindings() {
+    private fun proposeSimBindings(automatic: Boolean = false) {
         val session = CredentialStore.load(this)
         if (session == null) {
             Toast.makeText(this, "请先配对网关", Toast.LENGTH_LONG).show()
@@ -2022,12 +2065,24 @@ class MainActivity : AppCompatActivity() {
                     pendingMappingProposal = proposal
                     simProposalSubscriptions = subscriptions
                     selectedSimBindings.clear()
-                    renderSimProposal(proposal, subscriptions)
-                    setControlBusy(false, simMessage = "服务器已分配 SIM 身份。请为每一行选择对应卡槽的本机 SIM，然后确认。")
+                    // Each row came from one card in this phone; when every row has
+                    // exactly that one card in its slot, confirm it in the same step.
+                    val matched = SimAutoSync.autoSelections(proposal.mappings, subscriptions)
+                    if (matched != null) {
+                        selectedSimBindings.putAll(matched)
+                        persistSimProposalSelections(proposal)
+                        confirmSimBindings()
+                    } else {
+                        renderSimProposal(proposal, subscriptions)
+                        setControlBusy(false, simMessage = "服务器已分配 SIM 身份。请为每一行选择对应卡槽的本机 SIM，然后确认。")
+                    }
                 }
             } catch (e: Exception) {
                 val detail = (e as? ControlApiException)?.code ?: "SIM_PROPOSAL_FAILED"
-                runOnUiThread { setControlBusy(false, simMessage = "SIM 同步失败：$detail") }
+                runOnUiThread {
+                    setControlBusy(false, simMessage = "SIM 同步失败：$detail")
+                    if (automatic) appendLog("SIM 自动同步失败：$detail；可在设置中点「同步 SIM 列表」重试")
+                }
             }
         }, "gateway-sim-propose").start()
     }
@@ -2806,6 +2861,10 @@ class MainActivity : AppCompatActivity() {
     private fun dp(value: Int): Int = GatewayUi.dp(this, value)
 
     companion object {
+        /** The set of cards last synced by itself; kept for the process so a failed sync is not retried on every resume. */
+        @Volatile
+        private var lastAutoSimSyncKey: String? = null
+        private const val SIM_CHANGE_SETTLE_MILLIS = 1_500L
         private const val PAIRED_STATUS_PREFIX = "已配对网关"
         private const val UNPAIRED_STATUS = "未配对"
         private val CALL_STATES = setOf("GSM_RINGING", "GSM_DIALING", "BRIDGED", "TEARING_DOWN")
