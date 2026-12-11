@@ -6,6 +6,7 @@ import android.util.Log
 import com.callagent.gateway.BuildConfig
 import com.callagent.gateway.data.GatewayDatabase
 import com.callagent.gateway.sim.SimRegistry
+import com.callagent.rtcmedia.LegWake
 import com.callagent.rtcmedia.MediaApiException
 import com.callagent.rtcmedia.PcmBridge
 import com.callagent.rtcmedia.RelayRepository
@@ -168,13 +169,8 @@ class TestCallRunner(
             val candidate = snapshot.getString("candidate_client_id")
             event(call, "test_call_answered host=${candidate.take(8)}")
 
-            var admission: JSONObject? = null
-            val admissionUntil = SystemClock.elapsedRealtime() + 8_000
-            while (!call.finished.get() && SystemClock.elapsedRealtime() < admissionUntil) {
-                val next = call.node.api.request("GET", "/calls/${call.callId}/media", null)
-                if (next.optString("media_transport") == "webrtc") { admission = next; break }
-                Thread.sleep(150)
-            }
+            val admission = LegWake.awaitMedia(call.node.api, call.node.base, call.callId,
+                System.nanoTime() + 8_000_000_000L) { !call.finished.get() }
             val authorized = admission ?: return finish(call, call.finishReason ?: "media_not_selected")
             val binding = authorized.getJSONObject("binding")
             RelayPrefetch.learned(context, call.node.gatewayId, binding.getString("owner_id"))
@@ -186,7 +182,7 @@ class TestCallRunner(
                 forceRelay = BuildConfig.FORCE_RTC_RELAY,
                 additionalRelaySources = RelayRepository.resolveForCall(context, binding.getString("owner_id"), call.callId,
                     "node-" + binding.getString("gateway_id"), nodeServers = RelayRepository.servers(authorized.getJSONArray("ice_servers"))),
-                currentRelayNodeId = "node-" + binding.getString("gateway_id"))
+                currentRelayNodeId = "node-" + binding.getString("gateway_id"), signalBase = call.node.base)
             call.media = media
             if (call.finished.get()) { media.closeAfterControlEnd(); return }
             media.start()

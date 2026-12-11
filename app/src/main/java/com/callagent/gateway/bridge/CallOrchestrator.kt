@@ -255,13 +255,9 @@ class CallOrchestrator(
             check(mapping.voiceAvailable && mapping.phoneAccountHandle != null)
             check(rtcLegCurrent(id, gen))
             val pcm = PcmBridge()
-            var admission: JSONObject? = null
-            val until = System.nanoTime() + 8_000_000_000L
-            while (rtcLegCurrent(id, gen) && System.nanoTime() < until) {
-                val next = leg.node.api.request("GET", "/calls/$id/media", null)
-                if (next.getString("media_transport") == "webrtc") { admission = next; break }
-                Thread.sleep(150)
-            }
+            // The node holds the read, or notices it, when it can; otherwise poll every 150 ms.
+            val admission = com.callagent.rtcmedia.LegWake.awaitMedia(leg.node.api, leg.node.base, id,
+                System.nanoTime() + 8_000_000_000L) { rtcLegCurrent(id, gen) }
             val authorized = checkNotNull(admission) { "RTC_HOST_MEDIA_NOT_PREPARED" }
             com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.MEDIA_SELECTED)
             check(authorized.getString("call_control") == "rtc")
@@ -270,7 +266,7 @@ class CallOrchestrator(
             check(binding.getString("call_id") == id && binding.getString("gateway_id") == leg.node.gatewayId &&
                 binding.getString("sim_id") == snapshot.getString("sim_id") && binding.getLong("mapping_revision") == snapshot.getLong("mapping_revision")) { "RTC_MEDIA_BINDING_CHANGED" }
             val media = RtcAudioSession(context, authorized, leg.node.api, true, pcm,
-                forceRelay=com.callagent.gateway.BuildConfig.FORCE_RTC_RELAY,
+                forceRelay=com.callagent.gateway.BuildConfig.FORCE_RTC_RELAY, signalBase = leg.node.base,
                 currentRelayNodeId="node-"+binding.getString("gateway_id"),
                 additionalRelaySources = com.callagent.rtcmedia.RelayRepository.resolveForCall(context, binding.getString("owner_id"), id, "node-"+binding.getString("gateway_id"),nodeServers=com.callagent.rtcmedia.RelayRepository.servers(authorized.getJSONArray("ice_servers"))),
                 onDigit = { digit -> receiveRtcDigit(digit, gen) }, onFailure = { reason ->

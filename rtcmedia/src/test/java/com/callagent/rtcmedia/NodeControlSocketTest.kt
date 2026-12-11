@@ -139,4 +139,51 @@ class NodeControlSocketTest {
         }
     }
 
+
+    private fun echoing(opened:CountDownLatch,remote:java.util.concurrent.atomic.AtomicReference<WebSocket>)=MockResponse().withWebSocketUpgrade(object:WebSocketListener(){
+        override fun onOpen(ws:WebSocket,response:Response){remote.set(ws);opened.countDown()}
+        override fun onMessage(ws:WebSocket,text:String){val r=JSONObject(text);ws.send(JSONObject().put("version",1).put("request_id",r.getString("request_id")).put("status",200).put("body",JSONObject()).toString())}
+    })
+    @Test fun legNoticesReachTheirHandlersOnlyOnASocketThatAskedAndNeverCloseIt() {
+        MockWebServer().use{server->
+            val opened=CountDownLatch(1);val remote=java.util.concurrent.atomic.AtomicReference<WebSocket>()
+            server.enqueue(echoing(opened,remote))
+            val base=server.url("/").toString().trimEnd('/');NodeControlSocket.observed(base,setOf("rtc_control_ws_v1","rtc_leg_events_v1"))
+            val got=LinkedBlockingQueue<JSONObject>();val elsewhere=AtomicInteger()
+            NodeControlSocket.onRtcEvent(base,"mine"){got.add(it)}
+            NodeControlSocket.onRtcEvent("https://other.example","theirs"){elsewhere.incrementAndGet()}
+            assertNotNull(NodeControlSocket.request(base,"token","POST","/rtc/control/capability",JSONObject()))
+            assertEquals("/v1/rtc/control/ws?events=leg_v1",server.takeRequest().path)
+            assertTrue(opened.await(2,TimeUnit.SECONDS));assertTrue(NodeControlSocket.rtcEventsLive(base))
+            remote.get().send("""{"version":1,"event":"leg","call_id":"c","leg_id":"l","revision":4}""")
+            remote.get().send("""{"version":1,"event":"media","call_id":"c"}""")
+            assertEquals("l",got.poll(2,TimeUnit.SECONDS)!!.getString("leg_id"))
+            assertEquals("media",got.poll(2,TimeUnit.SECONDS)!!.getString("event"))
+            assertEquals(0,elsewhere.get())
+            // The socket stays open and keeps serving requests.
+            assertNotNull(NodeControlSocket.request(base,"token","POST","/rtc/control/capability",JSONObject()))
+            assertTrue(NodeControlSocket.rtcEventsLive(base));assertEquals(1,server.requestCount)
+            NodeControlSocket.offRtcEvent("mine")
+            remote.get().send("""{"version":1,"event":"leg","call_id":"c","leg_id":"l","revision":5}""")
+            assertNull(got.poll(300,TimeUnit.MILLISECONDS))
+        }
+    }
+    @Test fun aNodeWithoutNoticesIsNeverAskedForThem() {
+        MockWebServer().use{server->
+            val opened=CountDownLatch(1);val remote=java.util.concurrent.atomic.AtomicReference<WebSocket>()
+            server.enqueue(echoing(opened,remote))
+            val base=server.url("/").toString().trimEnd('/');NodeControlSocket.observed(base,setOf("rtc_control_ws_v1"))
+            assertNotNull(NodeControlSocket.request(base,"token","POST","/rtc/control/capability",JSONObject()))
+            assertEquals("/v1/rtc/control/ws",server.takeRequest().path)
+            assertFalse(NodeControlSocket.rtcEventsLive(base))
+        }
+    }
+    @Test fun longPolledReadsStayOnHttpsBecauseTheSocketCapsRequestsAtSixSeconds() {
+        MockWebServer().use{server->
+            val base=server.url("/").toString().trimEnd('/');NodeControlSocket.observed(base,setOf("rtc_control_ws_v1","rtc_leg_wait_v1"))
+            assertNull(NodeControlSocket.request(base,"token","GET","/rtc/legs/l?after=3&wait_ms=4000",null))
+            assertNull(NodeControlSocket.request(base,"token","GET","/calls/c/media?wait_ms=4000",null))
+            assertEquals(0,server.requestCount)
+        }
+    }
 }
