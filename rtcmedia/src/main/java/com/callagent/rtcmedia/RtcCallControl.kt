@@ -39,13 +39,21 @@ class RtcCallControl(private val api: MediaApi) {
         testRequestId?.let { body.put("test_request_id", it) }
         return committed("/rtc/control/${if (incoming) "incoming" else "calls"}", body)
     }
-    fun operation(id: String, kind: String, candidate: String? = null): JSONObject {
+    /**
+     * [revision] is the call's state_revision from a snapshot already in hand
+     * (a call list, a pushed snapshot, or the answer to the previous
+     * operation): the first attempt then needs no read. Revisions only grow,
+     * so a stale one costs a conflict, never a wrong commit.
+     */
+    fun operation(id: String, kind: String, candidate: String? = null, revision: Long? = null): JSONObject {
         // A CAS conflict authorizes a new attempt only after an authoritative
         // read. Network errors retry the exact same operation id and payload.
+        var known = revision?.takeIf { it > 0 }
         repeat(3) {
-            val snapshot = get(id)
+            val current = known ?: get(id).getLong("state_revision")
+            known = null
             val body = JSONObject().put("version", 1).put("operation_id", UUID.randomUUID().toString())
-                .put("revision", snapshot.getLong("state_revision")).put("kind", kind)
+                .put("revision", current).put("kind", kind)
             candidate?.let { body.put("candidate_client_id", it) }
             try { return committed("/rtc/control/calls/$id/operations", body) }
             catch (error: MediaApiException) { if (error.status != 409 || error.code != "CALL_STATE_CONFLICT") throw error }

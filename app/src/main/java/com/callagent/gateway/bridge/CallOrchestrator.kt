@@ -323,7 +323,7 @@ class CallOrchestrator(
                 // here can consume the cellular ringing window. PCM still waits
                 // for both peer connectivity and the real GSM ACTIVE callback.
                 check(GatewayDatabase.get(context).claimCallWinner(id, leg.node.gatewayId, candidate)) { "RTC_ANSWERED_ELSEWHERE" }
-                leg.node.control.operation(id, "winner", candidate)
+                rememberControlAnswer(leg.node.control.operation(id, "winner", candidate, knownRevision(id, snapshot)))
                 com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.WINNER_COMMITTED)
                 rtcControl?.winner(id, leg.node.gatewayId)
                 telecomHandler.post {
@@ -344,7 +344,7 @@ class CallOrchestrator(
                 val fresh = outboundMappingResolver(context, snapshot.getString("sim_id"), revision)
                 check(fresh == mapping) { "RTC_SIM_CHANGED_BEFORE_DISPATCH" }
                 check(outboundAudioPreparation()) { "RTC_CELLULAR_CONFIGURATION_UNAVAILABLE" }
-                leg.node.control.operation(id, "dispatch")
+                rememberControlAnswer(leg.node.control.operation(id, "dispatch", revision = knownRevision(id, snapshot)))
                 check(rtcLegCurrent(id, gen))
                 val placed = outboundCallDispatcher(context, snapshot.getString("to"), fresh) { placeCall ->
                     synchronized(this) {
@@ -374,7 +374,7 @@ class CallOrchestrator(
             if (!rtcLegCurrent(id, gen)) return@execute
             try {
                 check(activeMedia?.session?.cellularActive == true && mediaBridgeEstablished)
-                leg.node.control.operation(id, "active")
+                leg.node.control.operation(id, "active", revision = knownRevision(id, leg.snapshot, activeRtcLeg?.snapshot))
                 telecomHandler.post {
                     if (rtcLegCurrent(id, gen)) {
                         com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.AUDIO_READY)
@@ -384,6 +384,18 @@ class CallOrchestrator(
             } catch (_: Throwable) { telecomHandler.post { if (rtcLegCurrent(id, gen)) tearDown("Cellular ACTIVE report failed") } }
         }
     }
+
+    /** The control server's answer to this gateway's latest operation. */
+    @Volatile private var lastControlAnswer: JSONObject? = null
+    private fun rememberControlAnswer(answer: JSONObject) { lastControlAnswer = answer }
+    /**
+     * The newest state_revision of [id] among the snapshots in hand and the
+     * latest operation answer: an operation then needs no read first. Revisions
+     * only grow, so the largest is the newest; a stale one costs a conflict.
+     */
+    private fun knownRevision(id: String, vararg snapshots: JSONObject?): Long? =
+        (snapshots.toList() + lastControlAnswer).filterNotNull().filter { it.optString("call_id") == id }
+            .maxOfOrNull { it.optLong("state_revision") }?.takeIf { it > 0 }
 
     private var activeAudioSession: com.callagent.gateway.audio.CallAudioSession? = null
     @Volatile private var activeMedia: PreparedMedia? = null
