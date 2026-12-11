@@ -147,6 +147,7 @@ class RtcAudioSession(
                     "offer" -> {
                         check(gateway && !descriptionApplied)
                         descriptionApplied=true
+                        event("offer_received")
                         val answer=checkNotNull(peer).answer(signal.getString("sdp"))
                         // Gathering may run while the other endpoint renews authority.
                         refresh();send("answer",answer)
@@ -190,7 +191,9 @@ class RtcAudioSession(
         val result=api.request("GET","/rtc/legs/$legId",null)
         val snapshot=result.getJSONObject("state").getJSONObject("snapshot")
         revision=snapshot.getLong("revision")
-        cellularActive=result.getBoolean("cellular_active")
+        val active=result.getBoolean("cellular_active")
+        if(active&&!cellularActive&&!gateway)event("cellular_active_seen")
+        cellularActive=active
         lastSuccessfulRead=System.nanoTime()
         return result
     }
@@ -247,6 +250,7 @@ class RtcAudioSession(
         if(event.startsWith("stats "))Regex("relay_sources=([^ ]+)").find(event)?.groupValues?.get(1)?.let{RelayStatus.record(context,callId,it)}
         val line="media=webrtc call_control=$callControl call_id=$callId leg_id=$legId role=${if(gateway)"gateway" else "host"} event=$event"
         Log.i("GsmRtc",line);onLog(line)
+        CallTimeline.stageForEvent(event)?.let{CallTimeline.mark(callId,it)}
     }
     /** Explains a failed forced-relay call that never produced a local candidate.
      * Reported on failure only: during setup, TURN candidates may still be arriving. */

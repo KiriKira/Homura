@@ -111,7 +111,9 @@ object RelayRepository {
     fun resolveForCall(context:Context,scope:String,callId:String,currentNodeId:String?=null,nodeServers:List<RelayIceServer> = emptyList()):List<RelaySource> {
         val started=System.nanoTime()
         val sources=resolve(context,scope,currentNodeId,nodeServers)
-        runCatching{android.util.Log.i("GsmRtc","media=webrtc call_id=$callId event=relay_sources_resolved elapsed_ms=${TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started)} sources=${sources.size}")}
+        val elapsed=TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started)
+        runCatching{android.util.Log.i("GsmRtc","media=webrtc call_id=$callId event=relay_sources_resolved elapsed_ms=$elapsed sources=${sources.size}")}
+        CallTimeline.mark(callId,CallTimeline.RELAY_RESOLVED,"elapsed_ms=$elapsed sources=${sources.size}")
         return sources
     }
     /** Called off the UI thread after admission, with one total 1.5 s refresh deadline. */

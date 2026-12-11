@@ -212,6 +212,7 @@ class GatewayCallControl(private val context: Context, private val orchestrator:
             }
             check(offered>0){"RTC_INCOMING_NOT_OFFERED"}
             Log.i("GsmRtc","call_id=$id event=incoming_offered nodes=$offered ring_window_ms=$ringWindow")
+            com.callagent.rtcmedia.CallTimeline.mark(id,com.callagent.rtcmedia.CallTimeline.RING_RECEIVED,"nodes=$offered")
             return ringWindow
         }finally{
             fork.finishOffers()
