@@ -223,6 +223,8 @@ class CallOrchestrator(
             val gen = generation
             telecomHandler.post { if (generation == gen) listener?.onStateChanged(BridgeState.GSM_DIALING, "Preparing call") }
             com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.CONTROL_SEEN, "direction=outgoing")
+            // Relay sources are prepared while the host's media admission is awaited.
+            com.callagent.gateway.rtc.RelayPrefetch.start(context, leg.node.gatewayId, id)
             mediaWorker.execute { prepareRtcLeg(leg, gen, false) }
         }
     }
