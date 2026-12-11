@@ -2028,7 +2028,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (controlBusy) return
-        val operationId = UUID.randomUUID().toString()
+        var operationId = UUID.randomUUID().toString()
         val controlBase = session.controlBaseUrl
         setControlBusy(true, simMessage = "正在读取本机 SIM…")
         Thread({
@@ -2039,20 +2039,33 @@ class MainActivity : AppCompatActivity() {
                 if (subscriptions.isEmpty()) {
                     throw ControlApiException("SIM_UNAVAILABLE", "本机没有已启用的 SIM")
                 }
-                val mappings = JSONArray()
-                val existingBySubscription = snapshot.mappings.associateBy { it.subscriptionId }
-                subscriptions.sortedBy { it.slotIndex }.forEach { sub ->
-                    val row = JSONObject().put("slot_index", sub.slotIndex)
-                        .put("label", sub.displayName.ifBlank { "SIM ${sub.slotIndex + 1}" })
-                        .put("carrier_name", sub.carrierName)
-                        .put("phone_number", JSONObject.NULL)
-                    val known = existingBySubscription[sub.subscriptionId]
-                    if (known != null && known.identityState != SimRegistry.IdentityState.UNVERIFIED) {
-                        row.put("existing_sim_id", known.simId).put("same_sim_verified", true)
+                val confirmedIds = snapshot.mappings
+                    .filter { it.identityState != SimRegistry.IdentityState.UNVERIFIED }
+                    .associate { it.subscriptionId to it.simId }
+                fun rows(reuseReturningCards: Boolean) = JSONArray().apply {
+                    subscriptions.sortedBy { it.slotIndex }.forEach { sub ->
+                        val row = JSONObject().put("slot_index", sub.slotIndex)
+                            .put("label", sub.displayName.ifBlank { "SIM ${sub.slotIndex + 1}" })
+                            .put("carrier_name", sub.carrierName)
+                            .put("phone_number", JSONObject.NULL)
+                        // A card that comes back keeps its old id, so its messages
+                        // stay in the same conversations; a new card gets a new id.
+                        val reuse = if (reuseReturningCards) sub.knownSimId else confirmedIds[sub.subscriptionId]
+                        if (reuse != null) row.put("existing_sim_id", reuse).put("same_sim_verified", true)
+                        put(row)
                     }
-                    mappings.put(row)
                 }
-                val proposal = ControlApiClient(this, controlBase).proposeSimBindings(operationId, mappings)
+                val api = ControlApiClient(this, controlBase)
+                val proposal = try {
+                    api.proposeSimBindings(operationId, rows(reuseReturningCards = true))
+                } catch (e: ControlApiException) {
+                    // The server may no longer hold an old id (another server, or
+                    // its rows were cleared): fall back to fresh ids for those.
+                    val returning = subscriptions.any { it.knownSimId != null && it.knownSimId != confirmedIds[it.subscriptionId] }
+                    if (!returning || e.code !in setOf("SIM_MAPPING_CHANGED", "INVALID_SIM_MAPPINGS")) throw e
+                    appendLog("服务器不再保留这张卡的旧 SIM 身份，改为分配新身份")
+                    api.proposeSimBindings(UUID.randomUUID().toString().also { operationId = it }, rows(reuseReturningCards = false))
+                }
                 val encoded = JSONObject().put("mapping_revision", proposal.mappingRevision)
                     .put("mappings", JSONArray().apply {
                         proposal.mappings.forEach { m ->

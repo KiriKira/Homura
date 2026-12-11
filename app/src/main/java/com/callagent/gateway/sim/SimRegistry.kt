@@ -38,6 +38,9 @@ object SimRegistry {
     private const val KEY_OWNER_CONTROL_BASE_URL = "server_owner_control_base_url"
     private const val KEY_SALT = "fingerprint_salt"
     private const val KEY_MAPPINGS = "mappings"
+    private const val KEY_RETIRED = "retired_cards"
+    /** Cards that left this phone and whose server SIM id is kept for when they return. */
+    private const val MAX_RETIRED_CARDS = 8
 
     private val lock = Any()
 
@@ -94,6 +97,23 @@ object SimRegistry {
         /** The subscription identity recorded at confirmation is the one present now. */
         fun sameSubscription(recorded: String?, observed: String?): Boolean =
             recorded != null && recorded == observed
+
+        /**
+         * Whether a card seen now is the one a binding was made for. The
+         * salted ICCID decides when both sides have it; otherwise the same
+         * subscription record does, since Android keys those by ICCID and a
+         * different card always gets another subscription id.
+         */
+        fun sameCard(
+            recordedFingerprint: String?,
+            recordedSubscription: String?,
+            observedFingerprint: String?,
+            observedSubscription: String
+        ): Boolean = if (recordedFingerprint != null && observedFingerprint != null) {
+            recordedFingerprint == observedFingerprint
+        } else {
+            sameSubscription(recordedSubscription, observedSubscription)
+        }
 
         fun canUseSingleConfirmation(
             currentRevision: Long,
@@ -167,7 +187,13 @@ object SimRegistry {
         val phoneNumber: String?,
         val isMapped: Boolean,
         val fingerprintPresent: Boolean,
-        val voiceAvailable: Boolean
+        val voiceAvailable: Boolean,
+        /**
+         * The server SIM id this very card held before, if any: its current
+         * binding, or one it had before it was taken out or swapped away.
+         * Proposing it again keeps the card's messages under the same id.
+         */
+        val knownSimId: String? = null
     )
 
     data class SimRegistrySnapshot(
@@ -200,13 +226,22 @@ object SimRegistry {
         var subscriptionToken: String? = null
     )
 
+    /** A binding no longer current, kept only to recognise its card when it comes back. */
+    private data class RetiredCard(
+        val simId: String,
+        val fingerprint: String?,
+        val subscriptionToken: String?
+    )
+
     private data class RegistryState(
         var mappingRevision: Long,
         var localRevisionBarrier: Long,
         var ownerId: String,
         var ownerControlBaseUrl: String,
         val salt: ByteArray,
-        val mappings: LinkedHashMap<String, StoredMapping>
+        val mappings: LinkedHashMap<String, StoredMapping>,
+        /** Newest first; same owner as [mappings]. */
+        val retired: MutableList<RetiredCard> = mutableListOf()
     )
 
     private data class CurrentSubscription(
@@ -244,6 +279,7 @@ object SimRegistry {
         state.ownerId = current.gatewayId
         state.ownerControlBaseUrl = current.controlBaseUrl
         state.mappings.clear()
+        state.retired.clear()
         state.mappingRevision = 0L
         state.localRevisionBarrier = 0L
         persist(appContext, state)
@@ -443,6 +479,15 @@ object SimRegistry {
             val selected = current[confirmation.subscriptionId]
                 ?: throw SimMappingException(ErrorCode.SIM_UNAVAILABLE, "Selected SIM subscription is unavailable")
             val prior = state.mappings[simId]
+            val retired = state.retired.firstOrNull { it.simId == simId }
+            if (prior == null && retired != null && !Policy.sameCard(
+                    retired.fingerprint, retired.subscriptionToken, selected.fingerprint, selected.subscriptionToken
+                )) {
+                throw SimMappingException(
+                    ErrorCode.SIM_MAPPING_CHANGED,
+                    "This server SIM id belonged to a different SIM; request a new SIM id"
+                )
+            }
             if (Policy.fingerprintMismatch(prior?.fingerprint, selected.fingerprint)) {
                 throw SimMappingException(
                     ErrorCode.SIM_MAPPING_CHANGED,
@@ -469,7 +514,7 @@ object SimRegistry {
                 simId = simId,
                 subscriptionId = confirmation.subscriptionId,
                 slotIndex = selected.info.simSlotIndex,
-                fingerprint = selected.fingerprint ?: prior?.fingerprint,
+                fingerprint = selected.fingerprint ?: prior?.fingerprint ?: retired?.fingerprint,
                 identityState = if (selected.fingerprint != null) IdentityState.FINGERPRINT_VERIFIED else IdentityState.LOCAL_CONFIRMED,
                 confirmedBootCount = if (selected.fingerprint == null) readBootCount(appContext) else null,
                 accountHandleKey = accountKey ?: prior?.accountHandleKey,
@@ -477,6 +522,15 @@ object SimRegistry {
             ) to selected
         }
         state.mappingRevision = serverRevision
+        // Bindings left out are no longer current, but their card may come
+        // back: remember it so it can ask for the same id again.
+        val adopted = prepared.mapTo(HashSet()) { it.first.simId }
+        val dropped = state.mappings.values.filter { it.simId !in adopted }
+            .map { RetiredCard(it.simId, it.fingerprint, it.subscriptionToken) }
+            .filter { it.fingerprint != null || it.subscriptionToken != null }
+        val kept = state.retired.filter { old -> old.simId !in adopted && dropped.none { it.simId == old.simId } }
+        state.retired.clear()
+        state.retired.addAll((dropped + kept).take(MAX_RETIRED_CARDS))
         // This is a complete server proposal, not a partial update. Keeping an
         // old binding omitted from the accepted response would make it appear
         // current under the new revision after a SIM was removed/unverified.
@@ -626,6 +680,7 @@ object SimRegistry {
             mappingFor(state, stored, selected)
         }
         val mappedSubIds = state.mappings.values.mapTo(HashSet()) { it.subscriptionId }
+        val known = knownSimIds(state, current)
         val subscriptions = current.map { item ->
             val info = item.info
             SimSubscription(
@@ -636,7 +691,8 @@ object SimRegistry {
                 phoneNumber = info.number?.trim()?.ifEmpty { null },
                 isMapped = info.subscriptionId in mappedSubIds,
                 fingerprintPresent = item.fingerprint != null,
-                voiceAvailable = item.phoneAccountHandle != null
+                voiceAvailable = item.phoneAccountHandle != null,
+                knownSimId = known[info.subscriptionId]
             )
         }
         return SimRegistrySnapshot(
@@ -644,6 +700,29 @@ object SimRegistry {
             ownerGatewayId = state.ownerId,
             ownerControlBaseUrl = state.ownerControlBaseUrl.takeIf { state.ownerId.isNotEmpty() }
         )
+    }
+
+    /**
+     * The id each present card held before. A binding still confirmed for
+     * the subscription wins; otherwise a current or retired binding made for
+     * this same card. An id two cards could claim is given to neither.
+     */
+    private fun knownSimIds(state: RegistryState, current: List<CurrentSubscription>): Map<Int, String> {
+        val claims = current.mapNotNull { item ->
+            val confirmed = state.mappings.values.firstOrNull {
+                it.subscriptionId == item.info.subscriptionId && it.identityState != IdentityState.UNVERIFIED
+            }
+            val simId = confirmed?.simId
+                ?: state.mappings.values.firstOrNull {
+                    Policy.sameCard(it.fingerprint, it.subscriptionToken, item.fingerprint, item.subscriptionToken)
+                }?.simId
+                ?: state.retired.firstOrNull {
+                    Policy.sameCard(it.fingerprint, it.subscriptionToken, item.fingerprint, item.subscriptionToken)
+                }?.simId
+            simId?.let { item.info.subscriptionId to it }
+        }
+        val counts = claims.groupingBy { it.second }.eachCount()
+        return claims.filter { counts[it.second] == 1 }.toMap()
     }
 
     private fun mappingFor(
@@ -907,13 +986,27 @@ object SimRegistry {
             throw SimMappingException(ErrorCode.SIM_MAPPING_CHANGED, "Local SIM registry is corrupt")
         }
 
+        // Only a memory of past cards: a damaged list is dropped, not fatal.
+        val retired = runCatching {
+            val array = JSONArray(prefs.getString(KEY_RETIRED, "[]") ?: "[]")
+            (0 until array.length()).map { index ->
+                val item = array.getJSONObject(index)
+                RetiredCard(
+                    simId = canonicalServerSimId(item.getString("sim_id")),
+                    fingerprint = item.optString("fingerprint").takeIf { it.isNotEmpty() },
+                    subscriptionToken = item.optString("subscription_token").takeIf { it.isNotEmpty() }
+                )
+            }.filter { it.simId !in mappings }.distinctBy { it.simId }.take(MAX_RETIRED_CARDS)
+        }.getOrDefault(emptyList())
+
         return RegistryState(
             mappingRevision = prefs.getLong(KEY_REVISION, 0L).coerceAtLeast(0L),
             localRevisionBarrier = prefs.getLong(KEY_LOCAL_BARRIER, 0L).coerceAtLeast(0L),
             ownerId = prefs.getString(KEY_OWNER_ID, null).orEmpty(),
             ownerControlBaseUrl = prefs.getString(KEY_OWNER_CONTROL_BASE_URL, "").orEmpty(),
             salt = salt,
-            mappings = mappings
+            mappings = mappings,
+            retired = retired.toMutableList()
         )
     }
 
@@ -939,6 +1032,12 @@ object SimRegistry {
             .putString(KEY_OWNER_CONTROL_BASE_URL, state.ownerControlBaseUrl)
             .putString(KEY_SALT, android.util.Base64.encodeToString(state.salt, android.util.Base64.NO_WRAP))
             .putString(KEY_MAPPINGS, array.toString())
+            .putString(KEY_RETIRED, JSONArray().apply {
+                state.retired.forEach { card ->
+                    put(JSONObject().put("sim_id", card.simId).put("fingerprint", card.fingerprint ?: "")
+                        .put("subscription_token", card.subscriptionToken ?: ""))
+                }
+            }.toString())
             .commit()
         if (!saved) {
             throw SimMappingException(ErrorCode.SIM_UNAVAILABLE, "Could not persist local SIM mapping")
@@ -955,6 +1054,7 @@ object SimRegistry {
         val controlBaseUrl = session?.controlBaseUrl.orEmpty()
         if (state.ownerId == ownerId && state.ownerControlBaseUrl == controlBaseUrl) return
         state.mappings.clear()
+        state.retired.clear()
         state.mappingRevision = 0L
         state.localRevisionBarrier = 0L
         state.ownerId = ownerId
