@@ -22,16 +22,20 @@ internal class PeerLifecycle<T : AutoCloseable>(
     }
 
     fun install(resource: T): Boolean {
-        val accepted = synchronized(lock) {
-            if (closed) false else {
-                check(peer == null)
-                beforePublish()
-                peer = resource
-                true
-            }
-        }
+        val accepted = tryInstall(resource)
         if (!accepted) resource.close()
         return accepted
+    }
+
+    /** Publishes [resource] unless closed. A rejected resource stays the caller's to close, so a
+     * caller holding its own lock can dispose of it after releasing that lock. */
+    fun tryInstall(resource: T): Boolean = synchronized(lock) {
+        if (closed) false else {
+            check(peer == null)
+            beforePublish()
+            peer = resource
+            true
+        }
     }
 
     data class Retired<T>(val peer: T?, val notifyPeer: Boolean)
