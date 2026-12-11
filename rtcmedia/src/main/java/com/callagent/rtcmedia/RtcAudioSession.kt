@@ -36,6 +36,8 @@ class RtcAudioSession(
     /** The node's API base, to wait on its leg changes (long-poll or notices) when it offers that. */
     signalBase:String?=null
 ) : AutoCloseable {
+    /** The node takes queued ICE in one batch (rtc_signal_batch_v1); off once it refuses one. */
+    private var batchCandidates=CandidateBatch.supported(signalBase)
     private val callControl = admission.optString("call_control", "sip")
     private val binding = admission.getJSONObject("binding")
     val callId: String = binding.getString("call_id")
@@ -236,12 +238,29 @@ class RtcAudioSession(
         for(candidate in batch.candidates)outgoingIce.add(PendingIce(JSONObject()
             .put("candidate",candidate.sdp).put("sdp_mid",candidate.sdpMid).put("sdp_mline_index",candidate.sdpMLineIndex)))
         if(batch.complete && !localEndQueued){localEndQueued=true;outgoingIce.add(PendingIce(null))}
+        if(batchCandidates && outgoingIce.size>1 && sendBatch())return
         repeat(8){
             val item=outgoingIce.peek()?:return
             check(System.nanoTime()-item.queuedAt<10_000_000_000L){"candidate_delivery_timeout"}
             send(if(item.ice==null)"end_of_candidates" else "candidate",ice=item.ice,operationId=item.operationId)
             outgoingIce.remove()
         }
+    }
+    /** Sends the head of the ICE queue as one batch; false if the node refused the frame. */
+    private fun sendBatch():Boolean{
+        val items=CandidateBatch.take(outgoingIce.map{CandidateBatch.Item(it.operationId,it.ice)})
+        for(item in outgoingIce.take(items.size))check(System.nanoTime()-item.queuedAt<10_000_000_000L){"candidate_delivery_timeout"}
+        try{
+            val response=api.request("POST","/rtc/legs/$legId",CandidateBatch.frame(callId,legId,attemptId,generation,items))
+            revision=maxOf(revision,response.getJSONObject("ack").getLong("revision"))
+        }catch(failure:MediaApiException){
+            // The node advertised batches but refuses this frame: trickle one by one from now on.
+            if(failure.status!=400)throw failure
+            batchCandidates=false;event("candidate_batch_refused");return false
+        }
+        repeat(items.size){outgoingIce.remove()}
+        if(items.last().ice==null)event("end_of_candidates_committed")
+        return true
     }
     private fun send(kind:String,sdp:String?=null,ice:JSONObject?=null,operationId:String=UUID.randomUUID().toString()){
         val exactRevision=kind in setOf("offer","answer","restart")

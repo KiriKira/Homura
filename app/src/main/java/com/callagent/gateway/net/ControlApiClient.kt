@@ -131,7 +131,7 @@ class ControlApiClient(
     /** The whole public capabilities document, for its feature flags. */
     fun capabilityFlags(): JSONObject = request("GET", "/v1/capabilities", authenticated = false).also { data ->
         val list=data.optJSONArray("extensions")?:JSONArray()
-        com.callagent.rtcmedia.NodeControlSocket.observed(base,(0 until list.length()).map(list::getString).toSet()+setOf("ice_servers_v1","rtc_leg_wait_v1").filter(data::optBoolean))
+        com.callagent.rtcmedia.NodeControlSocket.observed(base,(0 until list.length()).map(list::getString).toSet()+setOf("ice_servers_v1","rtc_leg_wait_v1","rtc_signal_batch_v1").filter(data::optBoolean))
     }
     fun controlSocketAdvertised()=com.callagent.rtcmedia.NodeControlSocket.supports(base,"rtc_control_ws_v1")
 
