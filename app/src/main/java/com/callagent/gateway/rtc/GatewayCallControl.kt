@@ -25,7 +25,9 @@ private val SETTING_UP=setOf("reserved","pending_wakeup","ringing","dialing","co
 /** Per-node authenticated control loops. They share exactly one physical
  * orchestrator, SIM validator, occupancy and durable cellular executor. */
 class GatewayCallControl(private val context: Context, private val orchestrator: CallOrchestrator) : AutoCloseable {
-    class Node(val gatewayId: String, val api: MediaApi, val control: RtcCallControl, val primary: Boolean) {
+    class Node(val gatewayId: String, val api: MediaApi, val control: RtcCallControl, val primary: Boolean,
+               /** The node's API base: media waits on its leg changes when it offers that. */
+               val base: String? = null) {
         @Volatile var ready = false
         @Volatile var checked = false
         @Volatile var supported = false
@@ -77,7 +79,7 @@ class GatewayCallControl(private val context: Context, private val orchestrator:
                 val bounded=ControlApiClient(context,session.controlBaseUrl,vault,600)
                 try{if(bounded.capabilityFlags().optBoolean("ice_servers_v1"))bounded.rtcRequest("GET","/rtc/ice-servers",null) else null}catch(e:com.callagent.gateway.net.ControlApiException){throw MediaApiException(e.httpStatus,e.code)}
             }
-            val node=Node(session.gatewayId,api,RtcCallControl(api),primary)
+            val node=Node(session.gatewayId,api,RtcCallControl(api),primary,session.controlBaseUrl)
             nodes[node.gatewayId]=node
             val worker=Executors.newSingleThreadScheduledExecutor{Thread(it,"RTC-Gateway-${node.gatewayId.take(8)}")}
             workers[node.gatewayId]=worker
@@ -212,6 +214,7 @@ class GatewayCallControl(private val context: Context, private val orchestrator:
             }
             check(offered>0){"RTC_INCOMING_NOT_OFFERED"}
             Log.i("GsmRtc","call_id=$id event=incoming_offered nodes=$offered ring_window_ms=$ringWindow")
+            com.callagent.rtcmedia.CallTimeline.mark(id,com.callagent.rtcmedia.CallTimeline.RING_RECEIVED,"nodes=$offered")
             return ringWindow
         }finally{
             fork.finishOffers()

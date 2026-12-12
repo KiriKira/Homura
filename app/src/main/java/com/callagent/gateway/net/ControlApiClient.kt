@@ -131,7 +131,7 @@ class ControlApiClient(
     /** The whole public capabilities document, for its feature flags. */
     fun capabilityFlags(): JSONObject = request("GET", "/v1/capabilities", authenticated = false).also { data ->
         val list=data.optJSONArray("extensions")?:JSONArray()
-        com.callagent.rtcmedia.NodeControlSocket.observed(base,(0 until list.length()).map(list::getString).toSet()+if(data.optBoolean("ice_servers_v1"))setOf("ice_servers_v1")else emptySet())
+        com.callagent.rtcmedia.NodeControlSocket.observed(base,(0 until list.length()).map(list::getString).toSet()+setOf("ice_servers_v1","rtc_leg_wait_v1","rtc_signal_batch_v1").filter(data::optBoolean))
     }
     fun controlSocketAdvertised()=com.callagent.rtcmedia.NodeControlSocket.supports(base,"rtc_control_ws_v1")
 
@@ -341,7 +341,7 @@ class ControlApiClient(
     private fun gatewayId(): String = sessionOrThrow().gatewayId
 
     internal fun rtcRequest(method: String, path: String, body: JSONObject?): JSONObject {
-        require(path.matches(Regex("/(devices/self/rtc-capability|rtc/ice-servers|rtc/control/(capability|calls(/[a-zA-Z0-9_-]+(/operations)?)?|incoming)|rtc/legs/[a-zA-Z0-9_-]+|calls/[a-zA-Z0-9_-]+/media(/active)?)")))
+        require(path.matches(Regex("/(devices/self/rtc-capability|rtc/ice-servers|rtc/control/(capability|calls(/[a-zA-Z0-9_-]+(/operations)?)?|incoming)|rtc/legs/[a-zA-Z0-9_-]+(\\?after=[0-9]+&wait_ms=[0-9]+(&active=[01])?)?|calls/[a-zA-Z0-9_-]+/media(/active|\\?wait_ms=[0-9]+)?)")))
         val expected = sessionOrThrow()
         return try { request(method, "/v1$path", body, expectedGatewayId = expected.gatewayId) }
         catch (failure: ControlApiException) { throw com.callagent.rtcmedia.MediaApiException(failure.httpStatus, failure.code) }
@@ -382,7 +382,8 @@ class ControlApiClient(
             conn.instanceFollowRedirects = false
             conn.requestMethod = method
             conn.connectTimeout = ioTimeoutMillis ?: CONNECT_TIMEOUT_MS
-            conn.readTimeout = ioTimeoutMillis ?: READ_TIMEOUT_MS
+            // A long-polled read is held by the node for up to wait_ms before it answers.
+            conn.readTimeout = (ioTimeoutMillis ?: READ_TIMEOUT_MS) + longPollMillis(path)
             conn.setRequestProperty("Accept", "application/json")
             if (session != null) conn.setRequestProperty("Authorization", "Bearer ${session.accessToken}")
             if (body != null) {
@@ -485,6 +486,9 @@ class ControlApiClient(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 30_000
+        /** The wait a long-polled RTC read asks the node to hold it for (rtc_leg_wait_v1). */
+        internal fun longPollMillis(path: String): Int =
+            Regex("[?&]wait_ms=([0-9]{1,5})").find(path)?.groupValues?.get(1)?.toInt()?.coerceAtMost(10_000) ?: 0
         private const val MAX_RESPONSE_BYTES = 512 * 1024
         private const val MAX_BATCH_BYTES = 256 * 1024
         private val LOWER_SHA256 = Regex("^[a-f0-9]{64}$")

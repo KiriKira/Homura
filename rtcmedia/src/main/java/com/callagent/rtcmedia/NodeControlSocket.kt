@@ -34,10 +34,36 @@ object NodeControlSocket {
     private val listeners=ConcurrentHashMap<String,Pair<String,()->Unit>>()
     fun listen(base:String,owner:String,wake:()->Unit){listeners[owner]=root(base) to wake}
     fun unlisten(owner:String){listeners.remove(owner)}
+    private fun listened(key:String)=listeners.values.any{it.first==key}
+    private val sleeping=ConcurrentHashMap.newKeySet<String>()
+    /**
+     * While an idle phone relies on push to wake it, requests to [base] (its
+     * beats, capability renewals and SMS syncs) go over plain HTTPS: a socket
+     * opened for one of them would stay up for [IDLE_CLOSE_NS] and ping every
+     * 25 s, each ping waking the radio. An idle unlistened socket closes now.
+     * A listened socket is a wake channel and stays in use.
+     */
+    fun sleep(base:String,asleep:Boolean){
+        val key=root(base)
+        if(!asleep){sleeping.remove(key);return}
+        sleeping.add(key)
+        if(listened(key))return
+        // A request still waiting for its answer keeps its socket; the idle sweep closes it after.
+        links[key]?.let{if(it.idleFor()>0&&links.remove(key,it))it.close()}
+    }
+    fun asleep(base:String)=root(base) in sleeping
     fun live(base:String,token:String)=links[root(base)]?.let{it.isLive()&&it.identity==identity(token)}==true
     private fun identity(token:String)=MessageDigest.getInstance("SHA-256").digest(token.toByteArray()).joinToString(""){"%02x".format(it)}
     private fun hint(base:String){listeners.values.filter{it.first==root(base)}.forEach{runCatching(it.second)}}
     fun observed(base:String,extensions:Set<String>){features[root(base)]=extensions}
+    private val rtcHandlers=ConcurrentHashMap<String,Pair<String,(JSONObject)->Unit>>()
+    /** Receives [base]'s leg and media notices (rtc_leg_events_v1). They only
+     * say that something changed: the handler still reads it over the API. */
+    fun onRtcEvent(base:String,owner:String,handler:(JSONObject)->Unit){rtcHandlers[owner]=root(base) to handler}
+    fun offRtcEvent(owner:String){rtcHandlers.remove(owner)}
+    /** True while [base]'s socket is open and was opened asking for notices. */
+    fun rtcEventsLive(base:String)=links[root(base)]?.let{it.isLive()&&it.events}==true
+    private fun rtcEvent(base:String,frame:JSONObject){rtcHandlers.values.filter{it.first==base}.forEach{runCatching{it.second(frame)}}}
     fun supports(base:String,extension:String)=features[root(base)]?.contains(extension)==true
     private val limits=ConcurrentHashMap<String,Long>()
     private fun critical(path:String,body:JSONObject?)=path=="/auth/revoke" || Regex("/rtc/control/calls/[A-Za-z0-9_-]+").matches(path) ||
@@ -49,8 +75,11 @@ object NodeControlSocket {
         .pingInterval(25,TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
     fun request(base:String,token:String,method:String,path:String,body:JSONObject?,timeoutMs:Long=6000,idempotencyKey:String?=null):JSONObject? {
         if(limited(base,path,body))throw MediaApiException(429,"RATE_LIMITED")
+        // A long-polled read would outlast the socket's 6 s request cap: it stays on HTTPS.
+        if(path.contains("wait_ms="))return null
         if(!supports(base,"rtc_control_ws_v1")||!path.matches(Regex("/(auth/(refresh|revoke)|gateways(/[A-Za-z0-9_-]+/(heartbeat|sims|sim-bindings|events:batch|commands(/[A-Za-z0-9_-]+/claim)?))?|clients|messages(/[A-Za-z0-9_-]+)?|events(/ack)?|devices/self/(rtc-capability|reception)|rtc/(control/(capability|calls(/[A-Za-z0-9_-]+(/operations)?)?|incoming(-policy)?)|legs/[A-Za-z0-9_-]+)|calls(/[A-Za-z0-9_-]+(/media(/active)?)?)?)(\\?[^#\\s]*)?")))return null
         val key=root(base);if((retries[key]?.until?:0)>now())return null
+        if(key in sleeping&&!listened(key))return null
         val identity=MessageDigest.getInstance("SHA-256").digest(token.toByteArray()).joinToString(""){"%02x".format(it)}
         if(links.size>8){links.values.forEach{it.close()};links.clear()}
         val link=links.compute(key){_,old->if(old?.identity==identity)old else {old?.close();Link(key,token,identity)}}!!
@@ -61,13 +90,18 @@ object NodeControlSocket {
             else{if(failure.status==401){link.close();links.remove(key,link);if(path=="/auth/refresh")return null};throw failure}
         }catch(_:Exception){failed(key,link);null}
     }
-    internal fun clearForTests(){links.values.forEach{it.close()};links.clear();features.clear();retries.clear();limits.clear();listeners.clear();clock=System::nanoTime}
+    internal fun clearForTests(){links.values.forEach{it.close()};links.clear();features.clear();retries.clear();limits.clear();listeners.clear();sleeping.clear();rtcHandlers.clear();clock=System::nanoTime}
+    /** Feeds a frame to [base]'s socket as if the node had sent it. */
+    internal fun receiveForTests(base:String,text:String)=links[root(base)]?.receive(text)
     private fun failed(key:String,link:Link){
         link.close();links.remove(key,link)
         retries.compute(key){_,old->(old?:Retry()).apply{until=maxOf(until,now()+delay*1_000_000L);delay=(delay*2).coerceAtMost(300000)}}
     }
     private class Link(private val base:String,token:String,initialIdentity:String) {
         @Volatile var identity=initialIdentity;private set
+        /** Opened asking for leg/media notices. Never asked of a node that does
+         * not advertise them: an older client closes on an unknown frame. */
+        val events=supports(base,"rtc_leg_events_v1")
         @Volatile private var live=false
         @Volatile private var snapshot:JSONObject?=null
         @Volatile private var snapshotAt=0L
@@ -86,27 +120,10 @@ object NodeControlSocket {
         private val socket:WebSocket
         @Volatile private var blockedUntil=0L
         init{
-            val url=(base+"/v1/rtc/control/ws").replaceFirst("https://","wss://").replaceFirst("http://","ws://")
+            val url=(base+"/v1/rtc/control/ws"+if(events)"?events=leg_v1" else "").replaceFirst("https://","wss://").replaceFirst("http://","ws://")
             socket=client.newWebSocket(Request.Builder().url(url).header("Authorization","Bearer $token").build(),object:WebSocketListener(){
                 override fun onOpen(ws:WebSocket,response:Response){openedAt=now();live=true;opened.complete(Unit)}
-                override fun onMessage(ws:WebSocket,text:String){
-                    if(text.toByteArray().size>512*1024){close();return}
-                    try{
-                        val result=JSONObject(text);if(result.getInt("version")!=1){close();return}
-                        if(result.optString("event")=="snapshot"){
-                            epoch.incrementAndGet();idle.clear()
-                            snapshot=JSONObject().put("version",1).put("calls",result.getJSONArray("calls")).put("poll_after_ms",750)
-                                .apply{result.optJSONArray("test_call_requests")?.let{put("test_call_requests",it)}};snapshotAt=now();hint(base);return
-                        }
-                        val id=result.getString("request_id");val path=paths.remove(id)
-                        if(path=="/auth/refresh"&&result.optInt("status")==200){
-                            val next=result.getJSONObject("body").getString("access_token")
-                            identity=MessageDigest.getInstance("SHA-256").digest(next.toByteArray()).joinToString(""){"%02x".format(it)}
-                        }
-                        if(path=="/rtc/control/calls"&&result.optInt("status")==200){snapshot=result.getJSONObject("body");snapshotAt=now();lastLeaseReadAt=now()}
-                        pending.remove(id)?.complete(result)
-                    }catch(_:Exception){close()}
-                }
+                override fun onMessage(ws:WebSocket,text:String)=receive(text)
                 override fun onFailure(ws:WebSocket,t:Throwable,response:Response?){
                     live=false;hint(base)
                     val connectionLimit=response?.code==429&&runCatching{JSONObject(response.peekBody(8192).string()).optJSONObject("error")?.optString("code")=="CONTROL_CONNECTION_LIMIT"}.getOrDefault(false)
@@ -122,6 +139,25 @@ object NodeControlSocket {
                 }
                 override fun onClosed(ws:WebSocket,code:Int,reason:String){live=false;onFailure(ws,IllegalStateException("closed"),null)}
             })
+        }
+        fun receive(text:String){
+            if(text.toByteArray().size>512*1024){close();return}
+            try{
+                val result=JSONObject(text);if(result.getInt("version")!=1){close();return}
+                if(events&&!result.has("request_id")&&result.optString("event") in setOf("leg","media")){rtcEvent(base,result);return}
+                if(result.optString("event")=="snapshot"){
+                    epoch.incrementAndGet();idle.clear()
+                    snapshot=JSONObject().put("version",1).put("calls",result.getJSONArray("calls")).put("poll_after_ms",750)
+                        .apply{result.optJSONArray("test_call_requests")?.let{put("test_call_requests",it)}};snapshotAt=now();hint(base);return
+                }
+                val id=result.getString("request_id");val path=paths.remove(id)
+                if(path=="/auth/refresh"&&result.optInt("status")==200){
+                    val next=result.getJSONObject("body").getString("access_token")
+                    identity=MessageDigest.getInstance("SHA-256").digest(next.toByteArray()).joinToString(""){"%02x".format(it)}
+                }
+                if(path=="/rtc/control/calls"&&result.optInt("status")==200){snapshot=result.getJSONObject("body");snapshotAt=now();lastLeaseReadAt=now()}
+                pending.remove(id)?.complete(result)
+            }catch(_:Exception){close()}
         }
         fun request(method:String,path:String,body:JSONObject?,timeout:Long,idempotencyKey:String?):JSONObject {
             lastUsed=now()

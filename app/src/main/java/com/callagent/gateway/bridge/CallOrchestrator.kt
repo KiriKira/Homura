@@ -203,6 +203,7 @@ class CallOrchestrator(
                 if (snapshot.optString("candidate_client_id").isBlank() || activeRtcLeg != null) return
                 activeRtcLeg = leg
                 val gen = generation
+                com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.CONTROL_SEEN, "direction=incoming")
                 mediaWorker.execute { prepareRtcLeg(leg, gen, true) }
                 return
             }
@@ -221,6 +222,9 @@ class CallOrchestrator(
             mediaBridgeEstablished = false; bridgeState = BridgeState.GSM_DIALING
             val gen = generation
             telecomHandler.post { if (generation == gen) listener?.onStateChanged(BridgeState.GSM_DIALING, "Preparing call") }
+            com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.CONTROL_SEEN, "direction=outgoing")
+            // Relay sources are prepared while the host's media admission is awaited.
+            com.callagent.gateway.rtc.RelayPrefetch.start(context, leg.node.gatewayId, id)
             mediaWorker.execute { prepareRtcLeg(leg, gen, false) }
         }
     }
@@ -251,21 +255,18 @@ class CallOrchestrator(
             check(mapping.voiceAvailable && mapping.phoneAccountHandle != null)
             check(rtcLegCurrent(id, gen))
             val pcm = PcmBridge()
-            var admission: JSONObject? = null
-            val until = System.nanoTime() + 8_000_000_000L
-            while (rtcLegCurrent(id, gen) && System.nanoTime() < until) {
-                val next = leg.node.api.request("GET", "/calls/$id/media", null)
-                if (next.getString("media_transport") == "webrtc") { admission = next; break }
-                Thread.sleep(150)
-            }
+            // The node holds the read, or notices it, when it can; otherwise poll every 150 ms.
+            val admission = com.callagent.rtcmedia.LegWake.awaitMedia(leg.node.api, leg.node.base, id,
+                System.nanoTime() + 8_000_000_000L) { rtcLegCurrent(id, gen) }
             val authorized = checkNotNull(admission) { "RTC_HOST_MEDIA_NOT_PREPARED" }
+            com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.MEDIA_SELECTED)
             check(authorized.getString("call_control") == "rtc")
             val binding = authorized.getJSONObject("binding")
             com.callagent.gateway.rtc.RelayPrefetch.learned(context, leg.node.gatewayId, binding.getString("owner_id"))
             check(binding.getString("call_id") == id && binding.getString("gateway_id") == leg.node.gatewayId &&
                 binding.getString("sim_id") == snapshot.getString("sim_id") && binding.getLong("mapping_revision") == snapshot.getLong("mapping_revision")) { "RTC_MEDIA_BINDING_CHANGED" }
             val media = RtcAudioSession(context, authorized, leg.node.api, true, pcm,
-                forceRelay=com.callagent.gateway.BuildConfig.FORCE_RTC_RELAY,
+                forceRelay=com.callagent.gateway.BuildConfig.FORCE_RTC_RELAY, signalBase = leg.node.base,
                 currentRelayNodeId="node-"+binding.getString("gateway_id"),
                 additionalRelaySources = com.callagent.rtcmedia.RelayRepository.resolveForCall(context, binding.getString("owner_id"), id, "node-"+binding.getString("gateway_id"),nodeServers=com.callagent.rtcmedia.RelayRepository.servers(authorized.getJSONArray("ice_servers"))),
                 onDigit = { digit -> receiveRtcDigit(digit, gen) }, onFailure = { reason ->
@@ -320,12 +321,14 @@ class CallOrchestrator(
                 // here can consume the cellular ringing window. PCM still waits
                 // for both peer connectivity and the real GSM ACTIVE callback.
                 check(GatewayDatabase.get(context).claimCallWinner(id, leg.node.gatewayId, candidate)) { "RTC_ANSWERED_ELSEWHERE" }
-                leg.node.control.operation(id, "winner", candidate)
+                rememberControlAnswer(leg.node.control.operation(id, "winner", candidate, knownRevision(id, snapshot)))
+                com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.WINNER_COMMITTED)
                 rtcControl?.winner(id, leg.node.gatewayId)
                 telecomHandler.post {
                     if (rtcLegCurrent(id, gen)) {
                         activeGsmCall?.let { call ->
                             Log.i("GsmRtc", "media=webrtc call_control=rtc call_id=$id event=cellular_answer_requested")
+                            com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.CELLULAR_ANSWER_REQUESTED)
                             call.answer(android.telecom.VideoProfile.STATE_AUDIO_ONLY)
                         }
                     }
@@ -339,7 +342,7 @@ class CallOrchestrator(
                 val fresh = outboundMappingResolver(context, snapshot.getString("sim_id"), revision)
                 check(fresh == mapping) { "RTC_SIM_CHANGED_BEFORE_DISPATCH" }
                 check(outboundAudioPreparation()) { "RTC_CELLULAR_CONFIGURATION_UNAVAILABLE" }
-                leg.node.control.operation(id, "dispatch")
+                rememberControlAnswer(leg.node.control.operation(id, "dispatch", revision = knownRevision(id, snapshot)))
                 check(rtcLegCurrent(id, gen))
                 val placed = outboundCallDispatcher(context, snapshot.getString("to"), fresh) { placeCall ->
                     synchronized(this) {
@@ -369,13 +372,28 @@ class CallOrchestrator(
             if (!rtcLegCurrent(id, gen)) return@execute
             try {
                 check(activeMedia?.session?.cellularActive == true && mediaBridgeEstablished)
-                leg.node.control.operation(id, "active")
+                leg.node.control.operation(id, "active", revision = knownRevision(id, leg.snapshot, activeRtcLeg?.snapshot))
                 telecomHandler.post {
-                    if (rtcLegCurrent(id, gen)) { bridgeState = BridgeState.BRIDGED; listener?.onStateChanged(bridgeState, "Bridged") }
+                    if (rtcLegCurrent(id, gen)) {
+                        com.callagent.rtcmedia.CallTimeline.mark(id, com.callagent.rtcmedia.CallTimeline.AUDIO_READY)
+                        bridgeState = BridgeState.BRIDGED; listener?.onStateChanged(bridgeState, "Bridged")
+                    }
                 }
             } catch (_: Throwable) { telecomHandler.post { if (rtcLegCurrent(id, gen)) tearDown("Cellular ACTIVE report failed") } }
         }
     }
+
+    /** The control server's answer to this gateway's latest operation. */
+    @Volatile private var lastControlAnswer: JSONObject? = null
+    private fun rememberControlAnswer(answer: JSONObject) { lastControlAnswer = answer }
+    /**
+     * The newest state_revision of [id] among the snapshots in hand and the
+     * latest operation answer: an operation then needs no read first. Revisions
+     * only grow, so the largest is the newest; a stale one costs a conflict.
+     */
+    private fun knownRevision(id: String, vararg snapshots: JSONObject?): Long? =
+        (snapshots.toList() + lastControlAnswer).filterNotNull().filter { it.optString("call_id") == id }
+            .maxOfOrNull { it.optLong("state_revision") }?.takeIf { it > 0 }
 
     private var activeAudioSession: com.callagent.gateway.audio.CallAudioSession? = null
     @Volatile private var activeMedia: PreparedMedia? = null
