@@ -38,11 +38,55 @@ object RelayRepository {
      * prefetch while a call rings has no admission yet, but probing needs only
      * the address, so the node's own relay is ranked before the call is answered. */
     private val knownNodeServers=ConcurrentHashMap<String,List<RelayIceServer>>()
-    internal fun nodeServersForProbe(currentNodeId:String?,nodeServers:List<RelayIceServer>):List<RelayIceServer> {
+    /**
+     * The node relay to probe for [currentNodeId]: the servers its admission
+     * just named, else the last ones seen. Their URLs (never credentials: a
+     * probe is a bare STUN binding request) are also kept in [stored], so the
+     * first call after the app restarts can still probe the node beside the
+     * other relays instead of only once the node admits it.
+     */
+    internal fun nodeServersForProbe(currentNodeId:String?,nodeServers:List<RelayIceServer>,stored:NodeUrlStore?=null):List<RelayIceServer> {
         if(currentNodeId==null)return nodeServers
-        if(nodeServers.isNotEmpty()){knownNodeServers[currentNodeId]=nodeServers;return nodeServers}
-        return knownNodeServers[currentNodeId].orEmpty()
+        if(nodeServers.isNotEmpty()){
+            val previous=knownNodeServers.put(currentNodeId,nodeServers)
+            val urls=nodeServers.flatMap{it.urls}
+            if(stored!=null && previous?.flatMap{it.urls}!=urls)runCatching{stored.put(currentNodeId,urls)}
+            return nodeServers
+        }
+        knownNodeServers[currentNodeId]?.let{return it}
+        val urls=stored?.let{runCatching{it.get(currentNodeId)}.getOrNull()}.orEmpty()
+        if(urls.isEmpty())return emptyList()
+        return knownNodeServers.getOrPut(currentNodeId){listOf(RelayIceServer(urls))}
     }
+    /** Where node relay URLs outlive the process. */
+    internal interface NodeUrlStore {
+        fun get(nodeId:String):List<String>
+        fun put(nodeId:String,urls:List<String>)
+        fun remove(nodeId:String)
+        fun clear()
+    }
+    /** Node relay URLs in their own plain preferences: addresses only, no credentials. */
+    internal class PreferenceNodeUrls(context:Context):NodeUrlStore {
+        private val prefs=context.applicationContext.getSharedPreferences(NODE_URL_PREFS,Context.MODE_PRIVATE)
+        private fun all():JSONObject=runCatching{JSONObject(prefs.getString("nodes",null)?:"{}")}.getOrElse{JSONObject()}
+        override fun get(nodeId:String):List<String> {
+            val urls=all().optJSONObject(nodeId)?.optJSONArray("urls")?:return emptyList()
+            return (0 until urls.length()).mapNotNull{urls.optString(it).takeIf(::probeableUrl)}.take(MAX_NODE_URLS)
+        }
+        @Synchronized override fun put(nodeId:String,urls:List<String>) {
+            val kept=urls.filter(::probeableUrl).take(MAX_NODE_URLS);if(kept.isEmpty())return
+            val nodes=all().put(nodeId,JSONObject().put("urls",JSONArray(kept)).put("at",System.currentTimeMillis()))
+            // Keep the most recently seen nodes only.
+            nodes.keys().asSequence().toList().sortedByDescending{nodes.optJSONObject(it)?.optLong("at")?:0L}.drop(MAX_STORED_NODES).forEach(nodes::remove)
+            prefs.edit().putString("nodes",nodes.toString()).apply()
+        }
+        @Synchronized override fun remove(nodeId:String){val nodes=all();if(nodes.remove(nodeId)!=null)prefs.edit().putString("nodes",nodes.toString()).apply()}
+        override fun clear(){prefs.edit().clear().apply()}
+    }
+    internal fun probeableUrl(url:String)=url.length<=256 && (url.startsWith("stun:")||url.startsWith("turn:")||url.startsWith("turns:")) && url.none{it.isWhitespace()||it=='@'}
+    private const val NODE_URL_PREFS="rtc-node-relay-urls"
+    private const val MAX_NODE_URLS=4
+    private const val MAX_STORED_NODES=8
     private class Provider(val name:String,val identity:String,val fetch:()->JSONObject?)
     private val nodeProviders=ConcurrentHashMap<String,Provider>()
     fun registerNode(id:String,name:String,identity:String=id,fetch:()->JSONObject?){nodeProviders[id]=Provider(name,identity,fetch)}
@@ -55,7 +99,8 @@ object RelayRepository {
     /** A node the user removed: drop its saved relay entry as well, which retainNodes keeps
      * because it can run before the node list is known and would lose the user's settings. */
     @Synchronized fun forgetNode(context:Context,id:String){
-        nodeProviders.remove(id);cache.remove(id)
+        nodeProviders.remove(id);cache.remove(id);knownNodeServers.remove(id)
+        runCatching{PreferenceNodeUrls(context).remove(id)}
         val items=load(context);val kept=JSONArray();var removed=false
         for(i in 0 until items.length()){val item=items.getJSONObject(i);if(item.optString("id")==id&&item.optString("type")=="node")removed=true else kept.put(item)}
         if(removed){save(context,kept);revision.incrementAndGet()}
@@ -88,6 +133,7 @@ object RelayRepository {
     }
     @Synchronized fun reset(context:Context) {
         check(context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().clear().commit())
+        runCatching{PreferenceNodeUrls(context).clear()}
         KeyStore.getInstance("AndroidKeyStore").apply{load(null)}.deleteEntry(KEY);revision.incrementAndGet();cache.clear()
     }
     @Synchronized fun save(context:Context,items:JSONArray) {
@@ -208,7 +254,7 @@ object RelayRepository {
         val network=runCatching{context.getSystemService(android.net.ConnectivityManager::class.java)?.activeNetwork?.networkHandle}.getOrNull()
         val ranks=mutableMapOf<String,Long>()
         val probeResults=ExecutorCompletionService<Pair<String,Long?>>(workers)
-        val enabledNode=if(nodePolicy(context,currentNodeId).first)nodeServersForProbe(currentNodeId,nodeServers) else emptyList()
+        val enabledNode=if(nodePolicy(context,currentNodeId).first)nodeServersForProbe(currentNodeId,nodeServers,runCatching{PreferenceNodeUrls(context)}.getOrNull()) else emptyList()
         val probeCandidates=ready.map{it.second}+if(enabledNode.isEmpty())emptyList()else listOf(RelaySource(RelaySources.NODE_ID,enabledNode,staticOnly=false))
         val probeFutures=probeCandidates.map { source->probeResults.submit(Callable {
             val url=source.servers.flatMap{it.urls}.firstOrNull()?:return@Callable source.id to null

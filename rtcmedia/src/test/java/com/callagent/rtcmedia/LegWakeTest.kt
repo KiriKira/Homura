@@ -36,7 +36,8 @@ class LegWakeTest {
         wake.start()
         try {
             assertEquals("/rtc/legs/leg-1?after=0&wait_ms=4000&active=0", paths.poll(2, TimeUnit.SECONDS))
-            assertTrue("no read has come back yet", wake.readDue(System.nanoTime(), 0))
+            // The first long-poll is already out: the timer does not read beside it.
+            assertFalse(wake.readDue(System.nanoTime(), 0))
             answers.add(leg(3))
             assertEquals(3L, delivered.poll(2, TimeUnit.SECONDS)!!.getJSONObject("state").getJSONObject("snapshot").getLong("revision"))
             // It waits past what it read, even before the session takes the read in.
@@ -66,6 +67,27 @@ class LegWakeTest {
             val deadline = System.nanoTime() + 2_000_000_000L
             while (!wake.readDue(System.nanoTime(), 0) && System.nanoTime() < deadline) Thread.sleep(10)
             assertTrue("the session's timer reads again", wake.readDue(System.nanoTime(), 0))
+        } finally { wake.close() }
+    }
+
+    @Test fun aSettledCallHoldsNoLongPollAndResumesWhenBusyAgain() {
+        NodeControlSocket.observed("https://wait.example", setOf("rtc_leg_wait_v1"))
+        val paths = LinkedBlockingQueue<String>(); val answers = LinkedBlockingQueue<JSONObject>()
+        val settled = java.util.concurrent.atomic.AtomicBoolean(true)
+        val wake = LegWake("https://wait.example", { _, path, _ -> paths.add(path); answers.take() }, "leg-1",
+            { 7 }, { null }, { false }, { settled.get() }) {}
+        wake.start()
+        try {
+            // Connected and quiet: no wait is held, the session's throttled timer reads.
+            assertNull(paths.poll(700, TimeUnit.MILLISECONDS))
+            assertTrue(wake.readDue(System.nanoTime(), 0))
+            settled.set(false)
+            assertEquals("/rtc/legs/leg-1?after=7&wait_ms=4000", paths.poll(2, TimeUnit.SECONDS))
+            assertFalse(wake.readDue(System.nanoTime(), 0))
+            // Settling again ends long-polling once the held read returns.
+            settled.set(true); answers.add(leg(7))
+            assertNull(paths.poll(1200, TimeUnit.MILLISECONDS))
+            assertTrue(wake.readDue(System.nanoTime(), 0))
         } finally { wake.close() }
     }
 

@@ -15,6 +15,11 @@ import java.util.concurrent.TimeUnit
  *
  * [readRevision] is the highest revision the session has READ (never one from
  * its own command's ACK: a peer command committed in between would be skipped).
+ *
+ * Long-polling is for getting a call up. While [settled] holds (connected, no
+ * local signaling left to send) the thread holds no read at all and the
+ * session's throttled timer reads alone, as before long-polling existed; it
+ * resumes when the session is busy again.
  */
 class LegWake(
     private val base: String?,
@@ -25,6 +30,8 @@ class LegWake(
     /** The host's view of cellular_active, to wake when it differs; null for a gateway. */
     private val cellularActive: () -> Boolean?,
     private val closed: () -> Boolean,
+    /** True while the call needs no prompt wake-up; read from the wait thread. */
+    private val settled: () -> Boolean = { false },
     /** A long-polled read to apply, or null: read now. Called off the session's thread. */
     private val deliver: (JSONObject?) -> Unit,
 ) : AutoCloseable {
@@ -38,13 +45,22 @@ class LegWake(
 
     private val owner = "leg-wake-" + UUID.randomUUID()
     @Volatile private var stopped = false
+    /** A long-poll is outstanding (or about to be) and the last one did not fail. */
     @Volatile private var healthy = false
     @Volatile private var waitingSince = 0L
+    /** False after a failed long-poll until one succeeds: the timer then reads on its own. */
+    @Volatile private var trusted = true
     private var thread: Thread? = null
 
     fun start() {
         when (mode) {
-            Mode.LONG_POLL -> thread = Thread(::loop, "RTC-Wait-${legId.take(8)}").apply { isDaemon = true; start() }
+            Mode.LONG_POLL -> {
+                // The first long-poll is sent at once: the timer must not read
+                // beside it, so it counts as outstanding from here on.
+                waitingSince = System.nanoTime()
+                healthy = !settled()
+                thread = Thread(::loop, "RTC-Wait-${legId.take(8)}").apply { isDaemon = true; start() }
+            }
             Mode.PUSH -> NodeControlSocket.onRtcEvent(base!!, owner) { frame ->
                 if (frame.optString("event") == "leg" && frame.optString("leg_id") == legId &&
                     frame.optLong("revision", Long.MAX_VALUE) > readRevision()) deliver(null)
@@ -63,15 +79,22 @@ class LegWake(
     private fun loop() {
         var seen = 0L
         while (!stopped && !closed()) {
+            if (settled()) {
+                healthy = false
+                try { Thread.sleep(SETTLED_CHECK_MS) } catch (_: InterruptedException) { return }
+                continue
+            }
             val after = maxOf(seen, readRevision())
             val active = cellularActive()
             val began = System.nanoTime()
             waitingSince = began
+            healthy = trusted
             try {
                 val query = "?after=$after&wait_ms=$WAIT_MS" + (active?.let { "&active=" + if (it) 1 else 0 } ?: "")
                 val result = api.request("GET", "/rtc/legs/$legId$query", null)
                 val revision = result.getJSONObject("state").getJSONObject("snapshot").getLong("revision")
                 seen = maxOf(seen, revision)
+                trusted = true
                 healthy = true
                 if (stopped) return
                 deliver(result)
@@ -82,6 +105,7 @@ class LegWake(
                 return
             } catch (_: Throwable) {
                 // The session's own polling takes over and reports a lasting failure.
+                trusted = false
                 healthy = false
                 try { Thread.sleep(1000) } catch (_: InterruptedException) { return }
             }
@@ -103,6 +127,8 @@ class LegWake(
         private const val STALL_GRACE_NS = 2_000_000_000L
         /** With notices, the timer still reads this often in case one is lost. */
         private const val PUSH_FALLBACK_NS = 1_000_000_000L
+        /** How often a paused wait thread looks whether the call needs it again. */
+        private const val SETTLED_CHECK_MS = 500L
 
         /**
          * Reads a call's media choice until it is WebRTC, [current] turns false
