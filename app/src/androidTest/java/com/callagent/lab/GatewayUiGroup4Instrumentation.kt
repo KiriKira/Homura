@@ -104,7 +104,7 @@ class GatewayUiGroup4Instrumentation : Instrumentation() {
                 val tabLogs = first.findViewById<View>(R.id.tabLogs)
                 initialTabId = nav.selectedItemId
                 initialLogs = tabLogs.visibility == View.VISIBLE
-                initialFilterId = listOf(R.id.btnFilterAll, R.id.btnFilterIncoming, R.id.btnFilterOutgoing)
+                initialFilterId = listOf(R.id.btnFilterAll, R.id.btnFilterIncoming, R.id.btnFilterOutgoing, R.id.btnFilterSms)
                     .firstOrNull { first.findViewById<Chip>(it).isChecked } ?: R.id.btnFilterAll
                 initialConfigScroll = first.findViewById<ScrollView>(R.id.tabConfig).scrollY
                 initialUrl = first.findViewById<EditText>(R.id.etControlUrl).text.toString()
@@ -324,7 +324,7 @@ class GatewayUiGroup4Instrumentation : Instrumentation() {
                             nav.selectedItemId = initialTabId
                         }
                         activity.findViewById<ScrollView>(R.id.tabConfig).scrollTo(0, initialConfigScroll)
-                        val filters = listOf(R.id.btnFilterAll, R.id.btnFilterIncoming, R.id.btnFilterOutgoing)
+                        val filters = listOf(R.id.btnFilterAll, R.id.btnFilterIncoming, R.id.btnFilterOutgoing, R.id.btnFilterSms)
                         if (initialFilterId in filters) activity.findViewById<Chip>(initialFilterId).performClick()
                         activity.currentFocus?.clearFocus()
                         (activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as InputMethodManager)

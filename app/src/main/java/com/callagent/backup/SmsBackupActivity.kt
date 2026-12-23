@@ -181,7 +181,23 @@ abstract class SmsBackupActivity : AppCompatActivity() {
         }
         paneHost.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updatePaneLayout() }
 
-        addText(form, "短信备份与归档", 28, bold = true)
+        val titleBar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        titleBar.addView(MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
+            setIconResource(androidx.appcompat.R.drawable.abc_ic_ab_back_material)
+            iconTint = android.content.res.ColorStateList.valueOf(resolveColor(com.google.android.material.R.attr.colorOnSurface))
+            iconPadding = 0
+            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+            contentDescription = "返回"
+            cornerRadius = dp(24)
+            insetTop = 0
+            insetBottom = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            setOnClickListener { onBackPressedDispatcher.onBackPressed() }
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = -dp(12); marginEnd = dp(4) })
+        form.addView(titleBar)
+        addText(titleBar, "短信备份与归档", 24)
         addText(
             form,
             "备份包含本机已同步记录和此设备上的归档。服务器尚未同步的历史短信不会出现在文件中。",
@@ -199,7 +215,7 @@ abstract class SmsBackupActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
         })
         statusText = addText(form, "", 14, top = 8)
-        cancelButton = button(form, "取消当前操作", allowWhileBusy = true, track = false) {
+        cancelButton = button(form, "取消当前操作", allowWhileBusy = true, track = false, style = OUTLINED) {
             viewModel.cancelCurrentOperation()
         }.apply { visibility = View.GONE }
 
@@ -208,16 +224,23 @@ abstract class SmsBackupActivity : AppCompatActivity() {
             viewModel.beginEncryptedExport()
         }
         addText(form, "使用便携密码加密。密码至少 8 个字符，遗失后无法恢复。", 13, top = 0)
-        button(form, "导出 JSON") {
-            confirmPlaintextExport(SmsBackupExportFormat.JSON)
-        }
-        button(form, "导出 XML") {
-            confirmPlaintextExport(SmsBackupExportFormat.XML)
+        // Plain text files are the exception, so they do not look like the way to go.
+        val plainRow = LinearLayout(this)
+        form.addView(plainRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(4)
+        })
+        listOf(
+            button(plainRow, "导出 JSON", style = OUTLINED) { confirmPlaintextExport(SmsBackupExportFormat.JSON) },
+            button(plainRow, "导出 XML", style = OUTLINED) { confirmPlaintextExport(SmsBackupExportFormat.XML) },
+        ).forEachIndexed { index, half ->
+            half.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (index > 0) marginStart = dp(12)
+            }
         }
         addText(form, "JSON 和 XML 会包含短信正文。保存明文文件前请确认存放位置安全。", 13, top = 0)
 
         addText(form, "导入", 20, bold = true, top = 20)
-        button(form, "选择备份文件并预览") {
+        button(form, "选择备份文件并预览", style = TONAL) {
             pendingPickerAction = PickerAction.IMPORT
             openDocument.launch(arrayOf("*/*"))
         }
@@ -229,12 +252,12 @@ abstract class SmsBackupActivity : AppCompatActivity() {
         addText(form, "导入归档", 20, bold = true, top = 22)
         addText(form, "这里只展示导入的历史；导出文件还包含本机运行缓存和网关已保留的短信。", 13, top = 4)
         archiveSummary = addText(form, "已导入归档 0 条", 14, top = 4)
-        archiveToggleButton = button(form, "查看归档") {
+        archiveToggleButton = button(form, "查看归档", style = TONAL) {
             viewModel.toggleArchiveRows()
         }
         archiveRowsCard = verticalCard(form, top = 8)
         setCardVisibility(archiveRowsCard, visible = false)
-        loadMoreButton = button(form, "加载更多") {
+        loadMoreButton = button(form, "加载更多", style = OUTLINED) {
             viewModel.loadMoreArchiveRows()
         }.apply { visibility = View.GONE }
 
@@ -301,7 +324,7 @@ abstract class SmsBackupActivity : AppCompatActivity() {
         }
         addText(previewCard, "确认后将原子合并到本机只读归档；来源、账户与 SIM 不会绑定到当前设置。", 13, top = 6)
         button(previewCard, if (busy) "正在合并…" else "确认导入", track = false) { viewModel.applyImport() }.apply { isEnabled = !busy }
-        button(previewCard, "取消导入", track = false) { viewModel.cancelImportPreview() }.apply { isEnabled = !busy }
+        button(previewCard, "取消导入", track = false, style = OUTLINED) { viewModel.cancelImportPreview() }.apply { isEnabled = !busy }
     }
 
     private fun renderArchiveRows(records: List<SmsArchiveRecord>) {
@@ -323,7 +346,7 @@ abstract class SmsBackupActivity : AppCompatActivity() {
             val previewBody = if (record.body.length > 1000) record.body.take(1000) + "\n…" else record.body
             addText(archiveRowsCard, previewBody, 14, top = 6).setTextIsSelectable(true)
             if (record.body.length > 1000) {
-                button(archiveRowsCard, "查看完整短信", track = false) {
+                button(archiveRowsCard, "查看完整短信", track = false, style = OUTLINED) {
                     MaterialAlertDialogBuilder(this)
                         .setTitle("只读短信归档")
                         .setMessage(record.body)
@@ -532,9 +555,10 @@ abstract class SmsBackupActivity : AppCompatActivity() {
         title: String,
         allowWhileBusy: Boolean = false,
         track: Boolean = true,
+        style: Int = com.google.android.material.R.attr.materialButtonStyle,
         action: () -> Unit,
     ): MaterialButton =
-        MaterialButton(this).apply {
+        MaterialButton(this, null, style).apply {
             text = title
             minHeight = dp(56)
             setAllCaps(false)
@@ -608,7 +632,10 @@ abstract class SmsBackupActivity : AppCompatActivity() {
 
     companion object {
         private const val STATE_PICKER_ACTION = "smsBackup.pickerAction"
-        private const val MAX_FORM_WIDTH_DP = 840
+        /** Lines of text and buttons stay readable on an unfolded screen. */
+        private const val MAX_FORM_WIDTH_DP = 600
+        private val TONAL = com.google.android.material.R.attr.materialButtonTonalStyle
+        private val OUTLINED = com.google.android.material.R.attr.materialButtonOutlinedStyle
         private const val HINGE_CLEARANCE_DP = 12
         private const val MAX_PREVIEW_SOURCES = 8
     }
