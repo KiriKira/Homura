@@ -23,10 +23,12 @@ internal class NativePeer(
     private val onEvent: (String) -> Unit,
     private val onDigit: (Char) -> Unit,
     private val onFailure: (String) -> Unit,
-    forceRelay: Boolean = false,
+    private val forceRelay: Boolean = false,
     private val relayOrigins: (String) -> Set<String> = { emptySet() },
-    private val multipleSources:Boolean=false
-) : AutoCloseable {
+    private val multipleSources:Boolean=false,
+    /** Something the session should act on now instead of at its next tick: a local candidate, or the path came or went. */
+    private val onProgress: () -> Unit = {}
+) : MediaPeer {
     private val closed = AtomicBoolean()
     private val connected = CountDownLatch(1)
     private val localCandidates = LocalIceQueue<IceCandidate>()
@@ -37,9 +39,9 @@ internal class NativePeer(
     private val gatheredCandidateCount = java.util.concurrent.atomic.AtomicInteger()
     /** Local candidates native gathering has produced so far. Gathering COMPLETE
      * can precede late TURN candidates, so read this only when diagnosing a failure. */
-    val gatheredCandidates: Int get() = gatheredCandidateCount.get()
-    val hasQueuedCandidates: Boolean get() = localCandidates.hasCandidates()
-    fun takeCandidates(): LocalIceQueue.Batch<IceCandidate> = localCandidates.drain()
+    override val gatheredCandidates: Int get() = gatheredCandidateCount.get()
+    override val hasQueuedCandidates: Boolean get() = localCandidates.hasCandidates()
+    override fun takeCandidates(): LocalIceQueue.Batch<IceCandidate> = localCandidates.drain()
     private val lock = Any()
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private val pacer = ExternalPlayout.FramePacer()
@@ -53,7 +55,8 @@ internal class NativePeer(
     private val digitIds = linkedSetOf<String>()
     private var digitWindow = 0L
     private var digitCount = 0
-    @Volatile var isConnected = false; private set
+    @Volatile override var isConnected = false; private set
+    @Volatile override var everConnected = false; private set
     @Volatile private var audioEnabled = false
     @Volatile private var muted = false
 
@@ -109,9 +112,11 @@ internal class NativePeer(
                 if (isConnected) {
                     // Nomination succeeded. Seal this generation atomically;
                     // never trickle a later network callback after its END.
-                    localCandidates.seal()
+                    localCandidates.connected()
+                    everConnected = true
                     connected.countDown()
                 }
+                onProgress()
                 if (state == PeerConnection.PeerConnectionState.FAILED && !closed.get()) onFailure("dtls_connection_failed")
             }
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
@@ -122,7 +127,7 @@ internal class NativePeer(
                 gatheredCandidateCount.incrementAndGet()
                 if(multipleSources && !candidateBudget.accept(candidate.sdp)){onEvent("local_candidate_filtered_budget");return}
                 if (candidateCount.incrementAndGet()>128) { onFailure("local_candidate_budget"); return }
-                if (!localCandidates.add(candidate)) onEvent("late_local_candidate_ignored")
+                if (localCandidates.add(candidate, IceFragments.ofCandidate(candidate.sdp))) onProgress() else onEvent("late_local_candidate_ignored")
             }
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) = Unit
             override fun onAddStream(stream: MediaStream) = Unit
@@ -130,40 +135,79 @@ internal class NativePeer(
             override fun onDataChannel(channel: DataChannel) { attachControls(channel) }
             override fun onRenegotiationNeeded() = Unit
         }
-        val config = PeerConnection.RTCConfiguration(servers).apply {
-            if (forceRelay) iceTransportsType = PeerConnection.IceTransportsType.RELAY
-            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
-        }
-        peer = checkNotNull(factory.createPeerConnection(config,observer))
+        peer = checkNotNull(factory.createPeerConnection(configuration(servers),observer))
         peer.setAudioRecording(false);peer.setAudioPlayout(false)
         source = factory.createAudioSource(MediaConstraints().apply {
             if (pcm != null) for (key in listOf("googEchoCancellation","googAutoGainControl","googNoiseSuppression","googHighpassFilter")) optional += MediaConstraints.KeyValuePair(key,"false")
         })
         track = factory.createAudioTrack("gsm-audio",source)
         track.setEnabled(false)
-        peer.addTrack(track,listOf("gsm-call"))
-        val opus = factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO).codecs.filter { it.name.equals("opus",true) }
-        check(opus.isNotEmpty()) { "Opus unavailable" }
-        peer.transceivers.single().setCodecPreferences(opus).throwError()
+        val sender = peer.addTrack(track,listOf("gsm-call"))
+        val codecs = AudioProfile.preferred(factory.getRtpSenderCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO).codecs) { it.name }
+        check(codecs.isNotEmpty()) { "Opus unavailable" }
+        peer.transceivers.single().setCodecPreferences(codecs).throwError()
+        // Quality only: a stack that refuses the cap still carries the call.
+        runCatching {
+            val parameters = sender.parameters
+            parameters.encodings.forEach { it.maxBitrateBps = AudioProfile.OPUS_BITRATE }
+            sender.parameters = parameters
+        }
     }
 
-    fun offer(): String {
+    private fun configuration(servers: List<PeerConnection.IceServer>) = PeerConnection.RTCConfiguration(servers).apply {
+        if (forceRelay) iceTransportsType = PeerConnection.IceTransportsType.RELAY
+        sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+        // One transport for audio and digits: the default gathers, and allocates
+        // on every relay, once for each of them until the answer bundles them.
+        bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+        rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+        // Phones cannot accept TCP from each other; relays over TCP or TLS are not affected.
+        tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED
+        // After a stall the queued audio is played out quickly instead of staying as delay.
+        audioJitterBufferFastAccelerate = true
+    }
+
+    override fun offer(): String {
         attachControls(checkNotNull(peer.createDataChannel("gsm-controls",DataChannel.Init().apply { ordered=true })))
         return localDescription { peer.createOffer(it,MediaConstraints()) }
     }
-    fun answer(sdp: String): String {
+    override fun answer(sdp: String, servers: List<PeerConnection.IceServer>?): String {
+        if (servers != null) synchronized(lock) {
+            check(!closed.get()) { "closed" }
+            use(servers)
+        }
+        localCandidates.negotiated()
         setDescription(SessionDescription(SessionDescription.Type.OFFER,sdp),false)
         return localDescription { peer.createAnswer(it,MediaConstraints()) }
     }
-    fun remoteAnswer(sdp: String) = setDescription(SessionDescription(SessionDescription.Type.ANSWER,sdp),false)
-    fun remoteCandidate(mid: String, index: Int, candidate: String) {
+    override fun beginGeneration() { localCandidates.restart(); candidateBudget.restart(); candidateCount.set(0) }
+    override fun restartOffer(servers: List<PeerConnection.IceServer>?): String {
+        // A hangup on another thread disposes the peer under this lock.
+        synchronized(lock) {
+            check(!closed.get()) { "closed" }
+            servers?.let(::use)
+            peer.restartIce()
+        }
+        return localDescription { peer.createOffer(it,MediaConstraints()) }
+    }
+    /** The next gathering allocates on [servers]. */
+    private fun use(servers: List<PeerConnection.IceServer>) {
+        if (!peer.setConfiguration(configuration(servers))) onEvent("relay_refresh_rejected")
+    }
+    override fun sealCandidates() = localCandidates.seal()
+    override fun remoteAnswer(sdp: String) {
+        localCandidates.negotiated()
+        setDescription(SessionDescription(SessionDescription.Type.ANSWER,sdp),false)
+    }
+    override fun remoteCandidate(mid: String, index: Int, candidate: String) {
         check(peer.addIceCandidate(IceCandidate(mid,index,candidate))) { "remote_candidate_rejected" }
     }
     private fun localDescription(create: (SdpObserver)->Unit): String {
         val future = CompletableFuture<SessionDescription>()
         create(observer(created={ future.complete(it) },failed={ future.completeExceptionally(IllegalStateException("sdp_create")) }))
         val description=future.get(5,TimeUnit.SECONDS)
+        localCandidates.expect(IceFragments.of(description.description))
         setDescription(description,true)
         check(!closed.get()) { "closed" }
         // Every candidate is relayed exactly through the committed trickle
@@ -184,14 +228,14 @@ internal class NativePeer(
         override fun onCreateFailure(message:String)=failed()
         override fun onSetFailure(message:String)=failed()
     }
-    fun enableAudio(enabled:Boolean) = synchronized(lock) {
+    override fun enableAudio(enabled:Boolean) = synchronized(lock) {
         if (closed.get()) return@synchronized
         audioEnabled=enabled
         track.setEnabled(enabled && !muted)
         peer.setAudioRecording(enabled);peer.setAudioPlayout(enabled)
         onEvent(if(enabled) "audio_enabled" else "audio_suspended")
     }
-    fun mute(value:Boolean)=synchronized(lock){muted=value;if(!closed.get())track.setEnabled(audioEnabled && !value)}
+    override fun mute(value:Boolean)=synchronized(lock){muted=value;if(!closed.get())track.setEnabled(audioEnabled && !value)}
     private fun attachControls(channel:DataChannel) {
         // Runs on WebRTC's signaling thread for a remote channel. It must never
         // wait for [lock]: enableAudio() and close() hold it while calling the
@@ -220,7 +264,7 @@ internal class NativePeer(
             }
         })
     }
-    fun sendDtmf(digits:String)=synchronized(lock){
+    override fun sendDtmf(digits:String)=synchronized(lock){
         check(audioEnabled && isConnected && !closed.get()){"media_not_active"}
         require(digits.length in 1..16 && digits.all{it in "0123456789*#ABCD"})
         val channel=checkNotNull(controls.get());check(channel.state()==DataChannel.State.OPEN)
@@ -230,7 +274,7 @@ internal class NativePeer(
         }
         onEvent("dtmf_sent")
     }
-    fun stats()=synchronized(lock){
+    override fun stats()=synchronized(lock){
         if(closed.get())return@synchronized
         peer.getStats { report ->
             var tx=0L;var rx=0L;val types=linkedSetOf<String>()

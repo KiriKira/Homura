@@ -19,6 +19,8 @@ class MediaApiException(val status: Int, val code: String) : Exception(code)
 
 /** One immutable, server-authorized WebRTC audio leg. All SDP stays out of logs.
  * Signaling uses authenticated HTTPS; existing SIP controls the business call.
+ * A host whose network moved negotiates a new ICE generation on the same leg
+ * (see [IceRecovery]): the call, its keys and its audio stay as they are.
  * No method here can dial, answer a cellular call, or switch back to RTP audio. */
 class RtcAudioSession(
     private val context: Context,
@@ -45,31 +47,25 @@ class RtcAudioSession(
     private val attemptId = binding.getString("attempt_id")
     private val selfId = binding.getString(if (gateway) "gateway_id" else "client_id")
     private val remoteId = binding.getString(if (gateway) "client_id" else "gateway_id")
-    private val nodeServers = buildList {
-        val items = admission.getJSONArray("ice_servers")
-        for (i in 0 until items.length()) {
-            val item = items.getJSONObject(i)
-            val urls = item.getJSONArray("urls")
-            add(RelayIceServer((0 until urls.length()).map(urls::getString),
-                if (item.has("username")) item.getString("username") else null,
-                if (item.has("credential")) item.getString("credential") else null))
-        }
-    }
+    private val nodeServers = RelayRepository.servers(admission.getJSONArray("ice_servers"))
     private val nodeRelayPolicy=RelayRepository.nodePolicy(context,currentRelayNodeId)
-    private val relaySelection=RelaySources.selectForCall(if(nodeRelayPolicy.first)nodeServers else emptyList(),additionalRelaySources,RelayRepository.cachedRank(context,nodeServers),nodeRelayPolicy.second).let{TurnCredentials.resolve(it,onEvent=::event)}
+    private val relaySelection:RelaySelection=RelaySources.selectForCall(if(nodeRelayPolicy.first)nodeServers else emptyList(),additionalRelaySources,RelayRepository.cachedRank(context,nodeServers),nodeRelayPolicy.second).let{TurnCredentials.resolve(it,onEvent=::event)}
     private val relayDiagnostics=RelayGatheringDiagnostics(nodeServers,nodeRelayPolicy.first,additionalRelaySources,relaySelection)
-    private val servers = relaySelection.servers.map { item ->
+    private fun native(selection:RelaySelection):List<PeerConnection.IceServer> = selection.servers.map { item ->
         PeerConnection.IceServer.builder(item.urls).apply {
             item.username?.let(::setUsername)
             item.credential?.let(::setPassword)
         }.createIceServer()
     }
+    private val servers:List<PeerConnection.IceServer> = native(relaySelection)
+    /** When [servers]' credentials were issued: a node's last one hour. */
+    internal var credentialsAt=System.nanoTime()
     private val worker=Executors.newSingleThreadScheduledExecutor { task -> Thread(task,"RTC-Signal-${callId.take(8)}") }
-    private val lifecycle=PeerLifecycle<NativePeer>()
+    private val lifecycle=PeerLifecycle<MediaPeer>()
     private val failed=AtomicBoolean()
     private val negotiationLatch=CountDownLatch(1)
     private val connectionLatch=CountDownLatch(1)
-    private val peer:NativePeer? get()=lifecycle.get()
+    private val peer:MediaPeer? get()=lifecycle.get()
     @Volatile var isConnected=false;private set
     @Volatile var cellularActive=false;private set
     val isClosed: Boolean get() = lifecycle.isClosed
@@ -84,7 +80,6 @@ class RtcAudioSession(
     private var localEndQueued=false
     private var remoteEndSeen=false
     private var startedAt=0L
-    private var disconnectedAt=0L
     private var lastStats=0L
     private var lastPoll=0L
     /** Highest revision READ from the leg; ACKs of our own commands never raise it. */
@@ -93,14 +88,38 @@ class RtcAudioSession(
     @Volatile private var steady=false
     private val wake=LegWake(signalBase,api,legId,readRevision::get,{ if(gateway) null else cellularActive },
         { lifecycle.isClosed || failed.get() },{ steady }) { result -> runCatching { worker.execute { poll(result,force=true) } }; Unit }
+    /** Replaced by tests: the real endpoint needs a phone. */
+    internal var createPeer:()->MediaPeer={
+        NativePeer(context,callId,servers,pcm,::event,onDigit,::nativeFailed,
+            forceRelay,relaySelection::sourcesForUrl,relaySelection.hasAdditionalSources,::kick)
+    }
     private var generation=1
-    private val media=MediaIntent(lifecycle::tryInstall,{ if(lifecycle.isClosed) null else lifecycle.get() },NativePeer::mute,NativePeer::enableAudio)
-    private var everConnected=false
+    private var generationAt=0L
+    /** The leg's phase at the last read. */
+    private var phase=""
+    private val recovery=IceRecovery()
+    /** A new ICE generation this host is negotiating, until its offer is committed. */
+    private class Restart(var revision:Long) { var operationId:String=UUID.randomUUID().toString(); var offer:String?=null }
+    private var restart:Restart?=null
+    /** This gateway's answer until the node is known to have it. The offer is applied
+     * only once, so what is repeated is this command and never the answering. */
+    private var unconfirmedAnswer:JSONObject?=null
+    /** Signaling runs: before [start] an incoming call only prepares, and nothing may be sent. */
+    private var signaling=false
+    private val kicked=AtomicBoolean()
+    private val media=MediaIntent(lifecycle::tryInstall,{ if(lifecycle.isClosed) null else lifecycle.get() },MediaPeer::mute,MediaPeer::enableAudio)
+    @Volatile private var everConnected=false
+    /** The call was up at least once: outages are then waited out, see [IceRecovery.TOLERANCE_NS]. */
+    val wasConnected:Boolean get()=everConnected
 
     companion object {
         fun isAvailable(context:Context)=NativePeer.isAvailable(context)
-        fun select(api:MediaApi,callId:String):JSONObject = api.request("POST","/calls/$callId/media",JSONObject().put("media_transport","webrtc"))
-        /** The leg's signaling revision from the admission, or 0 when an older node leaves it out. */
+        /** Chooses WebRTC for the call. The node returns the same leg to the same host however often it asks. */
+        fun select(api:MediaApi,callId:String):JSONObject {
+            for(attempt in 1..3)try{return api.request("POST","/calls/$callId/media",JSONObject().put("media_transport","webrtc"))}
+            catch(failure:MediaApiException){if(failure.status<500 || attempt==3)throw failure;Thread.sleep(200L*attempt)}
+            error("unreachable")
+        }
         /**
          * What the session may count as read once its offer is committed. The
          * offer needs the exact revision, so an ACK one past it means nothing
@@ -110,6 +129,19 @@ class RtcAudioSession(
          */
         internal fun readAfterOffer(offeredAt:Long,ack:Long,admitted:Boolean,read:Long):Long =
             if(ack==offeredAt+1 && (admitted || read>=offeredAt))maxOf(read,ack) else read
+        /** Commands that name the leg's current revision; trickle and close tolerate racing frames. */
+        private val EXACT_REVISION=setOf("offer","answer","restart")
+        private val PATH_FAILURES=setOf("ice_failed","dtls_connection_failed")
+        private const val KICK_MS=20L
+        /** How long a lost offer or answer is repeated; a leg's negotiation lasts 30 s in all. */
+        private const val SDP_DELIVERY_NS=10_000_000_000L
+        /** Relays on a slow link still answer within this; then a restart's trickle ends. */
+        private const val RESTART_GATHER_NS=6_000_000_000L
+        /** A node's relay credentials last an hour. */
+        private const val CREDENTIALS_REUSE_NS=45*60_000_000_000L
+        /** The gateway's bridge waits 5 s for the node to take the cellular state. */
+        private const val ACTIVE_REPORT_NS=4_000_000_000L
+        /** The leg's signaling revision from the admission, or 0 when an older node leaves it out. */
         internal fun initialRevision(admission:JSONObject):Long=admission.optLong("revision",0L).takeIf{it>0}?:0L
     }
     fun start() {
@@ -121,7 +153,7 @@ class RtcAudioSession(
         try { worker.execute {
             try {
                 if(lifecycle.isClosed)return@execute
-                val native=NativePeer(context,callId,servers,pcm,::event,onDigit,{ reason -> runCatching { worker.execute { fail(reason) } }; Unit },forceRelay,relaySelection::sourcesForUrl,relaySelection.hasAdditionalSources)
+                val native=createPeer()
                 // Publication and replay of the latest send/mute intent are one step: a setter
                 // racing this install can no longer be overwritten by a stale replay.
                 if(!media.install(native))return@execute
@@ -133,10 +165,11 @@ class RtcAudioSession(
                     val offer=native.offer()
                     event("offer_created elapsed_ms=${TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-startedAt)}")
                     val offeredAt=revision
-                    send("offer",offer)
+                    send("offer",RestartSupport.mark(offer))
                     readRevision.set(readAfterOffer(offeredAt,revision,admitted,readRevision.get()))
                 }
                 if(!lifecycle.isClosed){
+                    signaling=true
                     worker.scheduleWithFixedDelay({poll(null,force=false)},0,250,TimeUnit.MILLISECONDS)
                     if(wake.mode!=LegWake.Mode.POLL)event("leg_wake mode=${wake.mode.name.lowercase()}")
                     wake.start()
@@ -157,8 +190,15 @@ class RtcAudioSession(
     private fun poll(supplied:JSONObject?,force:Boolean) {
         if(lifecycle.isClosed)return
         val now=System.nanoTime()
-        steady=isConnected && outgoingIce.isEmpty() && peer?.hasQueuedCandidates!=true && localEndQueued
+        // The path as it is now, and before any request: those fail while the network
+        // is gone, and neither they nor the pause below may hold up the path's clock.
+        val up=peer?.isConnected==true
+        if(!up)isConnected=false
+        recovery.observe(up,everConnected || up,now)
+        steady=up && isConnected && outgoingIce.isEmpty() && peer?.hasQueuedCandidates!=true && localEndQueued &&
+            restart==null && unconfirmedAnswer==null && descriptionApplied && (gateway || recovery.due(now)==null)
         if(supplied==null && !force && steady && now-lastPoll<2_000_000_000L)return
+        if(everConnected && recovery.giveUp(now)){fail("ice_recovery_timeout");return}
         try {
             val result=when{
                 supplied!=null -> absorb(supplied)
@@ -166,22 +206,118 @@ class RtcAudioSession(
                 else -> null
             }
             if(result!=null && !applyRead(result))return
+            if(!gateway)advanceRestart(now) else unconfirmedAnswer?.let(::deliverAnswer)
+            if(lifecycle.isClosed)return
             // Apply remote SDP before a burst of local ICE POSTs can delay it.
             flushCandidates()
             val connected=peer?.isConnected==true
             isConnected=connected
             if(connected){
-                everConnected=true;connectionLatch.countDown();disconnectedAt=0
+                everConnected=true;connectionLatch.countDown()
+                // A restart that kept the old path working ends its trickle on time, not on a new connection.
+                if(generation>1 && descriptionApplied && !localEndQueued && now-generationAt>RESTART_GATHER_NS)peer?.sealCandidates()
                 if(!gateway && cellularActive && !readyReported){readyReported=true;event("media_and_cellular_ready");onReady()}
-            }else if(everConnected){
-                if(disconnectedAt==0L)disconnectedAt=now
-                if(now-disconnectedAt>10_000_000_000L){fail("ice_recovery_timeout");return}
-            }else if(now-startedAt>28_000_000_000L){fail("media_negotiation_timeout");return}
+            }else if(!everConnected && now-startedAt>28_000_000_000L){fail("media_negotiation_timeout");return}
             if(now-lastStats>5_000_000_000L){lastStats=now;peer?.stats()}
         }catch(failure:MediaApiException){
-            if(failure.status in listOf(400,401,403,404,409,410,429)){fail("signal_${failure.code}")}
-            else if(System.nanoTime()-lastSuccessfulRead>10_000_000_000L)fail("signal_unavailable")
+            // The host opened a new generation while this end still sent for the old one.
+            // A live call also outlasts an answer that keeps losing the race for the revision.
+            val answering=everConnected && unconfirmedAnswer!=null
+            if(failure.status==409 && gateway && recovery.supported && (generationMoved() || answering))return
+            // Rate limiting says nothing about the call: once up, it waits it out like an outage.
+            val refused=failure.status in listOf(400,401,403,404,409) || failure.status==429 && !everConnected
+            // The other side hung up between two reads: the same news as reading a closed leg.
+            if(failure.status==410)fail("server_authorization_closed")
+            else if(refused){fail("signal_${failure.code}")}
+            else if(System.nanoTime()-lastSuccessfulRead>signalTolerance())fail("signal_unavailable")
         }catch(_:Throwable){fail("media_signal_or_native_failure")}
+    }
+    /** A connected call outlives a signaling outage as long as a lost network; one being set up fails sooner. */
+    private fun signalTolerance():Long=if(everConnected)IceRecovery.TOLERANCE_NS else 10_000_000_000L
+    /** Runs the session's next step now rather than at the next 250 ms tick. Candidates
+     * arrive in bursts, so a short pause still sends them together. */
+    internal fun kick() {
+        if(!kicked.compareAndSet(false,true))return
+        runCatching { worker.schedule({ kicked.set(false);if(signaling)poll(null,force=false) },KICK_MS,TimeUnit.MILLISECONDS) }.onFailure { kicked.set(false) }
+    }
+    /** This phone's default network changed. The host renegotiates the path over
+     * the new one at once; a gateway cannot (the node takes restarts from the
+     * host only) and re-reads the leg, where the host's restart will show. */
+    fun networkChanged() {
+        runCatching { worker.execute { if(signaling && !lifecycle.isClosed){event("network_changed");recovery.networkChanged();poll(null,force=true)} } }
+        // The read held open on the old network may hang; the timer reads until one succeeds again.
+        wake.distrust()
+    }
+    internal fun nativeFailed(reason:String) { runCatching { worker.execute { nativeFailure(reason) } } }
+    /** A native failure ends the call, unless it is the path's and both ends can renegotiate that. */
+    private fun nativeFailure(reason:String) {
+        if(reason in PATH_FAILURES && recovery.supported && peer?.everConnected==true){event("path_failed reason=$reason");recovery.pathFailed(System.nanoTime());poll(null,force=true)}
+        else fail(reason)
+    }
+    private fun generationMoved():Boolean {
+        val before=generation
+        // The new generation's answer may fail to go out here; the next poll sends it.
+        try{applyRead(refresh())}catch(_:MediaApiException){}catch(_:Throwable){return false}
+        return generation>before
+    }
+    /** Everything queued or applied for the previous generation is void. */
+    private fun beginGeneration(next:Int) {
+        generation=next;generationAt=System.nanoTime()
+        descriptionApplied=false;remoteEndSeen=false;localEndQueued=false;unconfirmedAnswer=null
+        consumedSequences.clear();outgoingIce.clear()
+        peer?.beginGeneration()
+    }
+    /**
+     * Moves the host's restart along: the node first opens the next generation,
+     * then takes its offer. Either POST may be lost with the old network, so
+     * each is repeated unchanged (the node answers a repeat with the first ACK)
+     * until it is known to have happened; an outage is thrown to [poll], which
+     * bounds it.
+     */
+    private fun advanceRestart(now:Long) {
+        val native=peer?:return
+        val step=restart?:run {
+            if(!descriptionApplied && phase!="negotiated")return
+            val reason=recovery.due(now)?:return
+            recovery.started(now)
+            event("ice_restart reason=$reason generation=${generation+1}")
+            Restart(revision).also{restart=it}
+        }
+        for(attempt in 0..8){
+            try {
+                if(step.offer==null){
+                    val ack=post(command("restart",step.revision,step.operationId))
+                    openedGeneration(native,step,ack.getInt("generation"))
+                }
+                post(command("offer",step.revision,step.operationId,sdp=RestartSupport.mark(checkNotNull(step.offer))))
+                restart=null;event("restart_offer_committed generation=$generation")
+                return
+            }catch(failure:MediaApiException){
+                if(failure.status!=409 || attempt==8)throw failure
+                // Another command, or a lost ACK of this one, moved the revision.
+                val snapshot=refresh().getJSONObject("state").getJSONObject("snapshot")
+                phase=snapshot.getString("phase")
+                if(phase=="closed"){fail("server_authorization_closed");return}
+                if(step.offer==null && snapshot.getInt("generation")>generation)openedGeneration(native,step,snapshot.getInt("generation"))
+                else if(step.offer!=null && phase!="waiting_offer"){restart=null;return}
+                else{step.revision=revision;step.operationId=UUID.randomUUID().toString()}
+            }
+        }
+    }
+    private fun openedGeneration(native:MediaPeer,step:Restart,next:Int) {
+        beginGeneration(next);phase="waiting_offer"
+        step.offer=native.restartOffer(renewedServers())
+        step.revision=revision;step.operationId=UUID.randomUUID().toString()
+    }
+    /** The node's relays with fresh credentials once the admission's near their one hour; null keeps what the peer has. */
+    private fun renewedServers():List<PeerConnection.IceServer>? {
+        if(System.nanoTime()-credentialsAt<CREDENTIALS_REUSE_NS)return null
+        return runCatching {
+            val fresh=RelayRepository.servers(api.request("GET","/rtc/ice-servers",null).getJSONArray("ice_servers"))
+            val selected=RelaySources.selectForCall(if(nodeRelayPolicy.first)fresh else emptyList(),additionalRelaySources,RelayRepository.cachedRank(context,fresh),nodeRelayPolicy.second)
+            credentialsAt=System.nanoTime()
+            native(TurnCredentials.resolve(selected,onEvent=::event))
+        }.getOrNull()
     }
     /** Applies one leg read; false once the session has failed or closed. */
     private fun applyRead(result:JSONObject):Boolean {
@@ -190,14 +326,27 @@ class RtcAudioSession(
         if(snapshot.getString("phase")=="closed"){fail("server_authorization_closed");return false}
         check(snapshot.getJSONObject("binding").getString("leg_id")==legId)
         check(snapshot.getJSONObject("binding").getString("call_id")==callId)
-        generation=snapshot.getInt("generation")
-        check(generation==1){"unsupported_remote_restart"}
+        val current=snapshot.getInt("generation")
+        // A long-poll answered before a restart can land after it.
+        if(current<generation)return true
+        if(current>generation){
+            // Only the host opens a generation; its own shows here when the ACK was lost.
+            val own=restart
+            check(if(gateway)recovery.supported else own!=null && own.offer==null){"unsupported_remote_restart"}
+            if(own==null){beginGeneration(current);event("ice_restart_received generation=$current")}
+            else openedGeneration(checkNotNull(peer),own,current)
+        }
+        phase=snapshot.getString("phase")
+        if(phase=="negotiated" && unconfirmedAnswer!=null)answerCommitted()
         // The durable relay intentionally expires SDP/ICE replay after 15s.
         // An already connected native peer retains the applied generation;
         // it only needs fresh authorization, not stale SDP replay. A new or
         // disconnected peer cannot reconstruct that generation from gaps.
-        if (!state.getBoolean("replay_complete")) {
-            check(descriptionApplied && peer?.isConnected == true) { "remote_replay_expired_before_connection" }
+        if (!state.getBoolean("replay_complete") && !(descriptionApplied && peer?.isConnected == true)) {
+            check(recovery.supported && peer?.everConnected == true) { "remote_replay_expired_before_connection" }
+            // This phone was away too long for this generation: only a new one brings the path back.
+            if (!gateway && phase == "negotiated") recovery.pathFailed(System.nanoTime())
+            return true
         }
         val signals=state.optJSONArray("signals") ?: org.json.JSONArray()
         for(i in 0 until signals.length()){
@@ -209,13 +358,25 @@ class RtcAudioSession(
                     check(gateway && !descriptionApplied)
                     descriptionApplied=true
                     event("offer_received")
-                    val answer=checkNotNull(peer).answer(signal.getString("sdp"))
-                    // Gathering may run while the other endpoint renews authority.
-                    refresh();send("answer",answer)
+                    val offer=signal.getString("sdp")
+                    recovery.supported=RestartSupport.marked(offer)
+                    // The host's candidates move the revision the answer must name, so it is
+                    // read once more, while the native answer is made rather than after it.
+                    val renewed=renewWhileAnswering()
+                    // A call older than its relay credentials needs new ones to allocate over a new network.
+                    val answer=checkNotNull(peer).answer(RestartSupport.strip(offer),if(generation>1)renewedServers() else null)
+                    // Without that read the answer goes out on the known revision, and a conflict re-reads it.
+                    runCatching{absorb(renewed())}
+                    // Applied: a failed delivery must not bring the same offer back on the next read.
+                    consumedSequences.add(sequence)
+                    deliverAnswer(command("answer",revision,UUID.randomUUID().toString(),RestartSupport.mark(answer)))
                 }
                 "answer" -> {
                     check(!gateway && !descriptionApplied)
-                    descriptionApplied=true;checkNotNull(peer).remoteAnswer(signal.getString("sdp"));event("answer_applied")
+                    val answer=signal.getString("sdp")
+                    recovery.supported=RestartSupport.marked(answer)
+                    descriptionApplied=true;checkNotNull(peer).remoteAnswer(RestartSupport.strip(answer));event("answer_applied")
+                    recovery.answered(System.nanoTime())
                 }
                 "candidate" -> {
                     check(descriptionApplied && !remoteEndSeen)
@@ -231,6 +392,24 @@ class RtcAudioSession(
             check(consumedSequences.size<=132)
         }
         return true
+    }
+    /** Sends the answer, or sends it again unchanged: the node answers a repeat with the first
+     * ACK. A failure is thrown to [poll], which bounds it and comes back here. */
+    private fun deliverAnswer(command:JSONObject) {
+        unconfirmedAnswer=command
+        deliver(command){unconfirmedAnswer=it}
+    }
+    private fun answerCommitted() {
+        unconfirmedAnswer=null;event("answer_committed")
+        // The server's winner authorization requires committed SDP,
+        // not completion of ICE gathering or peer connectivity.
+        negotiationLatch.countDown()
+    }
+    /** Starts a leg read beside the caller; the result waits for it and rethrows its failure. */
+    private fun renewWhileAnswering():()->JSONObject {
+        val read=java.util.concurrent.FutureTask { api.request("GET","/rtc/legs/$legId",null) }
+        Thread(read,"RTC-Answer-${legId.take(8)}").apply{isDaemon=true}.start()
+        return { try{read.get()}catch(failure:java.util.concurrent.ExecutionException){throw failure.cause?:failure} }
     }
     private var lastSuccessfulRead=System.nanoTime()
     private fun refresh():JSONObject = absorb(api.request("GET","/rtc/legs/$legId",null))
@@ -256,7 +435,7 @@ class RtcAudioSession(
         if(batchCandidates && outgoingIce.size>1 && sendBatch())return
         repeat(8){
             val item=outgoingIce.peek()?:return
-            check(System.nanoTime()-item.queuedAt<10_000_000_000L){"candidate_delivery_timeout"}
+            check(System.nanoTime()-item.queuedAt<signalTolerance()){"candidate_delivery_timeout"}
             send(if(item.ice==null)"end_of_candidates" else "candidate",ice=item.ice,operationId=item.operationId)
             outgoingIce.remove()
         }
@@ -264,7 +443,7 @@ class RtcAudioSession(
     /** Sends the head of the ICE queue as one batch; false if the node refused the frame. */
     private fun sendBatch():Boolean{
         val items=CandidateBatch.take(outgoingIce.map{CandidateBatch.Item(it.operationId,it.ice)})
-        for(item in outgoingIce.take(items.size))check(System.nanoTime()-item.queuedAt<10_000_000_000L){"candidate_delivery_timeout"}
+        for(item in outgoingIce.take(items.size))check(System.nanoTime()-item.queuedAt<signalTolerance()){"candidate_delivery_timeout"}
         try{
             val response=api.request("POST","/rtc/legs/$legId",CandidateBatch.frame(callId,legId,attemptId,generation,items))
             revision=maxOf(revision,response.getJSONObject("ack").getLong("revision"))
@@ -277,26 +456,42 @@ class RtcAudioSession(
         if(items.last().ice==null)event("end_of_candidates_committed")
         return true
     }
-    private fun send(kind:String,sdp:String?=null,ice:JSONObject?=null,operationId:String=UUID.randomUUID().toString()){
-        val exactRevision=kind in setOf("offer","answer","restart")
-        var command=JSONObject().put("version",1).put("call_id",callId).put("leg_id",legId)
+    private fun command(kind:String,revision:Long,operationId:String,sdp:String?=null,ice:JSONObject?=null):JSONObject =
+        JSONObject().put("version",1).put("call_id",callId).put("leg_id",legId)
             .put("attempt_id",attemptId).put("operation_id",operationId)
-            .put("generation",generation).put("revision",if(exactRevision)revision else 0).put("kind",kind)
-        if(sdp!=null)command.put("sdp",sdp)
-        if(ice!=null)command.put("ice",ice)
-        for(attempt in 0..8){
+            .put("generation",generation).put("revision",revision).put("kind",kind)
+            .apply{if(sdp!=null)put("sdp",sdp);if(ice!=null)put("ice",ice)}
+    /** Commits one command and returns its ACK. */
+    private fun post(command:JSONObject):JSONObject {
+        val ack=api.request("POST","/rtc/legs/$legId",command).getJSONObject("ack")
+        // A repeated command gets its first ACK again, which may be older than the last read.
+        revision=maxOf(revision,ack.getLong("revision"))
+        return ack
+    }
+    private fun send(kind:String,sdp:String?=null,ice:JSONObject?=null,operationId:String=UUID.randomUUID().toString()){
+        deliver(command(kind,if(kind in EXACT_REVISION)revision else 0,operationId,sdp,ice))
+    }
+    /** Commits [first]; [renamed] sees each form it takes when a conflict moves its revision. */
+    private fun deliver(first:JSONObject,renamed:(JSONObject)->Unit={}){
+        var command=first
+        val kind=first.getString("kind")
+        val exactRevision=kind in EXACT_REVISION
+        val until=System.nanoTime()+SDP_DELIVERY_NS
+        var conflicts=0
+        while(true){
             try {
-                val response=api.request("POST","/rtc/legs/$legId",command)
-                revision=response.getJSONObject("ack").getLong("revision")
-                // The server's winner authorization requires committed SDP,
-                // not completion of ICE gathering or peer connectivity.
-                if(kind=="answer")negotiationLatch.countDown()
-                if(kind!="candidate")event("${kind}_committed")
+                post(command)
+                if(kind=="answer")answerCommitted() else if(kind!="candidate")event("${kind}_committed")
                 return
             }catch(failure:MediaApiException){
-                if(failure.status!=409 || !exactRevision || attempt==8)throw failure
+                // A description lost on a weak link is sent again as it was: the node
+                // answers a repeated operation with its first ACK. Trickle and close
+                // are repeated by their own callers.
+                if(exactRevision && failure.status>=500 && System.nanoTime()<until && !lifecycle.isClosed){Thread.sleep(200);continue}
+                if(failure.status!=409 || !exactRevision || ++conflicts>8)throw failure
                 Thread.sleep(50)
-                refresh();command=JSONObject(command.toString()).put("revision",revision)
+                try{refresh()}catch(unread:MediaApiException){if(unread.status<500 || System.nanoTime()>=until)throw unread;continue}
+                command=JSONObject(command.toString()).put("revision",revision).also(renamed)
             }
         }
     }
@@ -309,8 +504,17 @@ class RtcAudioSession(
     fun markCellularActive(){
         worker.execute {
             if(lifecycle.isClosed)return@execute
-            try {api.request("POST","/calls/$callId/media/active",JSONObject().put("leg_id",legId));cellularActive=true;event("cellular_active")}
-            catch(_:Throwable){fail("cellular_authority_update_failed")}
+            reportCellularActive(System.nanoTime()+ACTIVE_REPORT_NS)
+        }
+    }
+    /** One lost request, or a leg that is just being renegotiated, must not end a call that was only now answered. */
+    private fun reportCellularActive(until:Long){
+        if(lifecycle.isClosed)return
+        try {api.request("POST","/calls/$callId/media/active",JSONObject().put("leg_id",legId));cellularActive=true;event("cellular_active")}
+        catch(failure:Throwable){
+            val passing=failure is MediaApiException && (failure.status==409 || failure.status==429 || failure.status>=500)
+            if(!passing || System.nanoTime()>=until)fail("cellular_authority_update_failed")
+            else runCatching{worker.schedule({reportCellularActive(until)},300,TimeUnit.MILLISECONDS)}
         }
     }
     private fun event(event:String){

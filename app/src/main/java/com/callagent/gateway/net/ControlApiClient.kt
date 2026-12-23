@@ -70,6 +70,12 @@ class ControlApiClient(
 ) {
     private val app = context.applicationContext
     private val base = normalizeBase(baseUrl)
+    /** Media signaling waiting for its answer. */
+    private val legRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<HttpURLConnection>()
+
+    /** This phone's default network changed: what waits on the old one would only run into its
+     * timeout. Every leg request is safe to repeat, and its sender does so over the new network. */
+    fun abandonLegRequests() = legRequests.forEach { runCatching { it.disconnect() } }
 
     fun pair(pairingCode: String, deviceName: String): PairResult {
         val response = request("POST", "/v1/pairings/claim", claimBody(pairingCode, deviceName), authenticated = false)
@@ -344,7 +350,11 @@ class ControlApiClient(
         require(path.matches(Regex("/(devices/self/rtc-capability|rtc/ice-servers|rtc/control/(capability|calls(/[a-zA-Z0-9_-]+(/operations)?)?|incoming)|rtc/legs/[a-zA-Z0-9_-]+(\\?after=[0-9]+&wait_ms=[0-9]+(&active=[01])?)?|calls/[a-zA-Z0-9_-]+/media(/active|\\?wait_ms=[0-9]+)?)")))
         val expected = sessionOrThrow()
         return try { request(method, "/v1$path", body, expectedGatewayId = expected.gatewayId) }
-        catch (failure: ControlApiException) { throw com.callagent.rtcmedia.MediaApiException(failure.httpStatus, failure.code) }
+        catch (failure: ControlApiException) {
+            // No answer at all: callers repeat that like a server error, and must not take it for a refusal.
+            if (failure.code == NETWORK_ERROR) throw com.callagent.rtcmedia.MediaApiException(503, "NETWORK_UNAVAILABLE")
+            throw com.callagent.rtcmedia.MediaApiException(failure.httpStatus, failure.code)
+        }
         catch (_: java.io.IOException) { throw com.callagent.rtcmedia.MediaApiException(503, "NETWORK_UNAVAILABLE") }
     }
 
@@ -378,6 +388,7 @@ class ControlApiClient(
         // HTTPS keeps the platform's default certificate and hostname checks.
         val conn = url.openConnection() as? HttpURLConnection
             ?: throw ControlApiException("INVALID_CONTROL_URL", "控制端点必须使用 http:// 或 https://")
+        if (path.startsWith("/v1/rtc/legs/")) legRequests.add(conn)
         try {
             conn.instanceFollowRedirects = false
             conn.requestMethod = method
@@ -413,8 +424,11 @@ class ControlApiClient(
         } catch (e: ControlApiException) {
             throw e
         } catch (_: Exception) {
-            throw ControlApiException("NETWORK_ERROR", "控制服务器连接失败", retryable = true)
-        } finally { conn.disconnect() }
+            throw ControlApiException(NETWORK_ERROR, "控制服务器连接失败", retryable = true)
+        } finally {
+            legRequests.remove(conn)
+            conn.disconnect()
+        }
     }
 
     private fun accessSession(): CredentialStore.Session {
@@ -484,6 +498,7 @@ class ControlApiClient(
     }
 
     companion object {
+        private const val NETWORK_ERROR = "NETWORK_ERROR"
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 30_000
         /** The wait a long-polled RTC read asks the node to hold it for (rtc_leg_wait_v1). */

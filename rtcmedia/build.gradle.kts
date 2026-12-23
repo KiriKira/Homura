@@ -21,6 +21,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // Session tests log through android.util.Log, which the unit-test android.jar only stubs.
+    testOptions { unitTests.isReturnDefaultValues = true }
 }
 tasks.named("preBuild") { dependsOn(prepareSdk) }
 dependencies {
@@ -35,4 +37,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     testImplementation("org.json:json:20240303")
+    // Plain Java parts only (IceCandidate); the native library needs a phone.
+    testImplementation(files(sdkOutput.map { it.file("external-playout.aar") }).builtBy(prepareSdk))
 }

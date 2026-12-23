@@ -152,6 +152,7 @@ class GatewayService : Service() {
 
     // ── Network change detection ────────────────────────
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var defaultNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     /** Last transport we logged, so the constant capability churn does not
      *  fill the log with identical lines. */
@@ -257,9 +258,26 @@ class GatewayService : Service() {
             .build()
         cm.registerNetworkCallback(request, cb)
         networkCallback = cb
+        // The one above sees every network; only a new default moves this phone's connections.
+        val moved = object : ConnectivityManager.NetworkCallback() {
+            private var current: Network? = cm.activeNetwork
+            override fun onAvailable(network: Network) {
+                if (network == current) return
+                current = network
+                Log.i(TAG, "Default network changed")
+                com.callagent.rtcmedia.NodeControlSocket.networkChanged()
+                orchestrator?.onNetworkChanged()
+            }
+            override fun onLost(network: Network) { if (network == current) current = null }
+        }
+        if (runCatching { cm.registerDefaultNetworkCallback(moved) }.isSuccess) defaultNetworkCallback = moved
     }
 
     private fun unregisterNetworkCallback() {
+        defaultNetworkCallback?.let { callback ->
+            runCatching { (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(callback) }
+        }
+        defaultNetworkCallback = null
         networkCallback?.let {
             try {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -275,8 +293,8 @@ class GatewayService : Service() {
         if (currentLocalIp.isEmpty()) return
         val newIp = getLocalIp()
         if (newIp == "0.0.0.0" || newIp == currentLocalIp) return
-        // Call control is HTTPS polling and WebRTC renegotiates its own
-        // candidates, so a new address needs nothing rebuilt.
+        // Call control is HTTPS polling, and a live call's media moves with the
+        // default network (see registerNetworkCallback): nothing to rebuild here.
         broadcastLog("NET: IP changed $currentLocalIp → $newIp")
         currentLocalIp = newIp
     }

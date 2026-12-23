@@ -186,4 +186,27 @@ class NodeControlSocketTest {
             assertEquals(0,server.requestCount)
         }
     }
+    @Test fun aNetworkChangeFailsWhatWaitsOnTheOldSocketAndTheNextRequestOpensANewOneAtOnce() {
+        MockWebServer().use{server->
+            val received=CountDownLatch(1);val sockets=AtomicInteger()
+            // The first socket takes a request and never answers, like one bound to a Wi-Fi that went silent.
+            server.enqueue(MockResponse().withWebSocketUpgrade(object:WebSocketListener(){
+                override fun onOpen(ws:WebSocket,response:Response){sockets.incrementAndGet()}
+                override fun onMessage(ws:WebSocket,text:String){received.countDown()}
+            }))
+            server.enqueue(MockResponse().withWebSocketUpgrade(object:WebSocketListener(){
+                override fun onOpen(ws:WebSocket,response:Response){sockets.incrementAndGet()}
+                override fun onMessage(ws:WebSocket,text:String){ws.send(JSONObject().put("version",1).put("request_id",JSONObject(text).getString("request_id")).put("status",200).put("body",JSONObject().put("state","new")).toString())}
+            }))
+            val base=server.url("/").toString().trimEnd('/');NodeControlSocket.observed(base,setOf("rtc_control_ws_v1"))
+            val stuck=CompletableFuture.supplyAsync{val began=System.nanoTime();NodeControlSocket.request(base,"token","GET","/rtc/legs/leg-1",null) to System.nanoTime()-began}
+            assertTrue(received.await(2,TimeUnit.SECONDS))
+            NodeControlSocket.networkChanged()
+            val (answer,took)=stuck.get(3,TimeUnit.SECONDS)
+            assertNull("falls back to HTTPS",answer);assertTrue("without waiting out its 6 s",took<3_000_000_000L)
+            // What failed because the network moved says nothing about the new one: no backoff.
+            assertEquals("new",NodeControlSocket.request(base,"token","GET","/rtc/legs/leg-1",null)!!.getString("state"))
+            assertEquals(2,sockets.get())
+        }
+    }
 }
