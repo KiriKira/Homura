@@ -11,4 +11,6 @@ internal class CandidateBudget {
         val old=counts[group]?:0;if(old>=maximum)return false
         counts[group]=old+1;return true
     }
+    /** The node counts each ICE generation's candidates afresh. */
+    @Synchronized fun restart()=counts.clear()
 }

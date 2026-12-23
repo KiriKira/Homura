@@ -45,7 +45,7 @@
 - **产物：** 调试包在 `app/build/outputs/apk/debug/app-debug.apk`；`./build.sh` 额外打出 Magisk 模块（`gateway-magisk.zip`）。
 - **别用卸载重装解决签名冲突：** 会丢掉本机未决的发送账本。所有正式版共用同一 versionCode，可直接覆盖升级或回退。
 
-更多文档：[Magisk 适配说明](docs/magisk-runtime.md) · [设备验收状态](docs/devices.md) · [多节点配置](docs/mesh.md) · [短信备份与归档](docs/sms-backup.md) · [界面与后台说明](docs/android-ui-and-background.md)
+更多文档：[Magisk 适配说明](docs/magisk-runtime.md) · [设备验收状态](docs/devices.md) · [多节点配置](docs/mesh.md) · [通话换网与弱网恢复](docs/call-network-recovery.md) · [短信备份与归档](docs/sms-backup.md) · [界面与后台说明](docs/android-ui-and-background.md)
 
 测试通话内嵌音频为 muque「いいんじゃない」（`app/src/main/res/raw/test_call_music.m4a`），仅用于测试，版权归原作者所有。
 

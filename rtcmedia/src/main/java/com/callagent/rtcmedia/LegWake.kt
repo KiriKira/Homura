@@ -76,6 +76,9 @@ class LegWake(
         Mode.POLL -> true
     }
 
+    /** The network under an outstanding long-poll changed: the timer reads on its own until one succeeds. */
+    fun distrust() { trusted = false; healthy = false }
+
     private fun loop() {
         var seen = 0L
         while (!stopped && !closed()) {

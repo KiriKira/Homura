@@ -123,11 +123,17 @@ class CallOrchestrator(
         rtcControl = GatewayCallControl(context, this).also { it.start() }
     }
 
-    fun onRtcControlLost(node: GatewayCallControl.Node) {
+    /** [silentNanos]: how long [node]'s call control has not answered. A call that is
+     * up outlives 30 s of it, as on the host; the node's authorization lasts longer. */
+    fun onRtcControlLost(node: GatewayCallControl.Node, silentNanos: Long) {
         telecomHandler.post {
-            if (activeRtcLeg?.node === node) tearDown("Call control authorization expired")
+            if (activeRtcLeg?.node === node && silentNanos > controlTolerance(activeMedia?.session?.wasConnected == true))
+                tearDown("Call control authorization expired")
         }
     }
+
+    /** This phone's default network moved: the live call's media re-reads its leg over the new one. */
+    fun onNetworkChanged() { activeMedia?.session?.networkChanged() }
 
     /** Ends calls the ledger left `unknown` once no cellular call can still exist.
      *
@@ -1162,6 +1168,7 @@ class CallOrchestrator(
         private const val MAX_DTMF_TONE_MS = 2_000L
         /** How long a dispatch may stay unreported by Telecom before it counts as never placed. */
         private const val UNSEEN_DISPATCH_SETTLE_MS = 30_000L
+        internal fun controlTolerance(connected: Boolean): Long = if (connected) 30_000_000_000L else 15_000_000_000L
         /** Longer than a call-control poll plus a request, at the slow cadence. */
         internal const val RING_ANSWER_GRACE_MS = 2_000L
         internal const val DIRECTION_UNKNOWN = -1

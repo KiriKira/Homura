@@ -12,7 +12,8 @@ object NodeControlSocket {
     private fun now()=clock()
     private fun root(base:String)=base.trimEnd('/').removeSuffix("/v1")
     private val features=ConcurrentHashMap<String,Set<String>>()
-    private data class Retry(var delay:Long=1000,var until:Long=0)
+    /** [imposed]: the node itself asked to wait until then. */
+    private data class Retry(var delay:Long=1000,var until:Long=0,var imposed:Long=0)
     private val retries=ConcurrentHashMap<String,Retry>()
     private val links=ConcurrentHashMap<String,Link>()
     /** A socket nothing listens on closes after this long unused: a standby
@@ -52,6 +53,17 @@ object NodeControlSocket {
         links[key]?.let{if(it.idleFor()>0&&links.remove(key,it))it.close()}
     }
     fun asleep(base:String)=root(base) in sleeping
+    /**
+     * This phone's default network changed. A socket on the old one may neither
+     * fail nor answer for a while (weak Wi-Fi that stays associated), and every
+     * request on it would wait out its timeout. All sockets close, what waits
+     * on one fails now and goes over HTTPS, and the next request opens a new
+     * socket without the backoff earned on the old network.
+     */
+    fun networkChanged(){
+        links.forEach{(key,link)->if(links.remove(key,link))link.close()}
+        retries.keys.forEach{key->retries.computeIfPresent(key){_,old->if(old.imposed>now())old.apply{until=imposed;delay=1000}else null}}
+    }
     fun live(base:String,token:String)=links[root(base)]?.let{it.isLive()&&it.identity==identity(token)}==true
     private fun identity(token:String)=MessageDigest.getInstance("SHA-256").digest(token.toByteArray()).joinToString(""){"%02x".format(it)}
     private fun hint(base:String){listeners.values.filter{it.first==root(base)}.forEach{runCatching(it.second)}}
@@ -127,7 +139,7 @@ object NodeControlSocket {
                 override fun onFailure(ws:WebSocket,t:Throwable,response:Response?){
                     live=false;hint(base)
                     val connectionLimit=response?.code==429&&runCatching{JSONObject(response.peekBody(8192).string()).optJSONObject("error")?.optString("code")=="CONTROL_CONNECTION_LIMIT"}.getOrDefault(false)
-                    if(connectionLimit){val seconds=response?.header("Retry-After")?.toLongOrNull()?.coerceIn(1,86400)?:30L;retries.compute(root(base)){_,old->(old?:Retry()).apply{until=maxOf(until,now()+seconds*1_000_000_000L)}}}
+                    if(connectionLimit){val seconds=response?.header("Retry-After")?.toLongOrNull()?.coerceIn(1,86400)?:30L;retries.compute(root(base)){_,old->(old?:Retry()).apply{until=maxOf(until,now()+seconds*1_000_000_000L);imposed=until}}}
                     else if(response?.code==429)rateLimited(base,response.header("Retry-After")?.toLongOrNull()?:60L)
                     val failure=MediaApiException(if(connectionLimit)503 else response?.code?:503,if(response?.code==401)"INVALID_CREDENTIALS" else "CONTROL_SOCKET_UNAVAILABLE")
                     opened.completeExceptionally(failure);pending.values.forEach{it.completeExceptionally(failure)};pending.clear()

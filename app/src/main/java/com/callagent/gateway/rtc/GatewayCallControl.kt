@@ -151,7 +151,8 @@ class GatewayCallControl(private val context: Context, private val orchestrator:
             if(node.testCalls)testCalls.onRequests(node,list.testRequests)
         }catch(_:Throwable){
             node.ready=false
-            if(System.nanoTime()-node.lastSeen>15_000_000_000L)orchestrator.onRtcControlLost(node)
+            val silent=System.nanoTime()-node.lastSeen
+            if(silent>15_000_000_000L)orchestrator.onRtcControlLost(node,silent)
         }
     }
     /** Offers the ringing cellular call to every ready node. A definite create
