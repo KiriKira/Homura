@@ -205,6 +205,38 @@ class GatewayPagesTest {
         }
     }
 
+    /** The emulator supplement measures the same, but only runs when asked for. */
+    @Test
+    fun everythingThatCanBeTouchedIsLargeEnough() {
+        listOf(false, true).forEach { paired ->
+            if (paired) pair()
+            open { activity ->
+                activity.tab(R.id.navSettings)
+                val small = targets(activity.findViewById(R.id.tabConfig)).toMutableList()
+                settingsPages.forEach { (entry, page) ->
+                    activity.tab(R.id.navTraffic)
+                    activity.tab(R.id.navSettings)
+                    activity.tap(entry)
+                    assertTrue(activity.shown(page))
+                    val content = activity.findViewById<ViewGroup>(page)
+                    assertTrue("a bar and one scroll view", content.getChildAt(1) is android.widget.ScrollView)
+                    small += targets(content)
+                }
+                assertTrue("measured nothing", small.isNotEmpty())
+                assertEquals("paired: $paired", emptyList<String>(), small.filter { (_, width, height) -> width < 48 || height < 48 }.map { it.toString() })
+            }
+        }
+    }
+
+    private fun targets(view: View): List<Triple<String, Int, Int>> = if (view.visibility != View.VISIBLE) emptyList() else {
+        val own = if (!view.isClickable) emptyList() else {
+            val density = view.resources.displayMetrics.density
+            val name = "${view.javaClass.simpleName} ${view.contentDescription ?: texts(view).firstOrNull()}"
+            listOf(Triple(name, Math.round(view.width / density), Math.round(view.height / density)))
+        }
+        own + if (view is ViewGroup) (0 until view.childCount).flatMap { targets(view.getChildAt(it)) } else emptyList()
+    }
+
     @Test
     fun theSameDayOfAnotherYearIsAnotherDay() {
         val year = java.util.Calendar.getInstance().apply { add(java.util.Calendar.DAY_OF_YEAR, -10) }
