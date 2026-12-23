@@ -14,32 +14,40 @@ internal class IceRecovery {
     /** Both ends understand a new generation (see [RestartSupport]); until then a lost path only waits. */
     @Volatile var supported = false
     @Volatile private var changed = false
-    @Volatile private var failed = false
+    /** When the path was last reported failed, or 0. */
+    @Volatile private var failedAt = 0L
     private var restarts = 0
     /** Restarts since the path last worked: each waits longer for the one before it. */
     private var attempts = 0
     private var restartedAt = 0L
+    private var answeredAt = 0L
     private var lostAt = 0L
 
     /** This phone's default network moved: the current path is dead or about to be. */
     fun networkChanged() { changed = true }
 
     /** ICE gave up on every pair, or part of this generation's signaling expired unread. */
-    fun pathFailed() { failed = true }
+    fun pathFailed(now: Long) { failedAt = now }
 
     /** The path's state now; [ever] once it has worked in this call. */
     fun observe(connected: Boolean, ever: Boolean, now: Long) {
-        if (connected) { lostAt = 0L; failed = false; attempts = 0 }
-        else if (ever && lostAt == 0L) lostAt = now
+        if (connected) {
+            // ICE reports its failure before the connection's state follows: only a path that
+            // came back, or that never went, has outlived the report.
+            if (failedAt != 0L && (lostAt != 0L || now - failedAt >= FAILURE_SETTLES_NS)) failedAt = 0L
+            lostAt = 0L; attempts = 0
+        } else if (ever && lostAt == 0L) lostAt = now
     }
 
     /** Why the host should restart ICE now, or null. */
     fun due(now: Long): String? {
         if (!supported || restarts >= MAX_RESTARTS) return null
-        if (restarts > 0 && now - restartedAt < spacing()) return null
+        // The path has its time from the answer on, which a weak link may have held up for long;
+        // a restart then would only throw away the one about to work. A new network waits for neither.
+        if (restarts > 0 && now - (if (changed) restartedAt else maxOf(restartedAt, answeredAt)) < spacing()) return null
         return when {
             changed -> "network_changed"
-            failed -> "ice_failed"
+            failedAt != 0L -> "ice_failed"
             lostAt != 0L && now - lostAt >= LOST_BEFORE_RESTART_NS -> "ice_disconnected"
             else -> null
         }
@@ -48,8 +56,11 @@ internal class IceRecovery {
     fun started(now: Long) {
         restarts++; attempts++
         restartedAt = now
-        changed = false; failed = false
+        changed = false; failedAt = 0L
     }
+
+    /** The peer's answer is applied: the current generation can connect from now on. */
+    fun answered(now: Long) { answeredAt = now }
 
     /** The path has been gone too long. Without restarts at both ends it rarely comes back at all. */
     fun giveUp(now: Long): Boolean =
@@ -67,6 +78,8 @@ internal class IceRecovery {
         const val MAX_RESTARTS = 7
         /** ICE often mends a short gap itself; a restart then would only cost traffic. */
         const val LOST_BEFORE_RESTART_NS = 1_500_000_000L
+        /** The connection's own state follows ICE's failure well within this. */
+        const val FAILURE_SETTLES_NS = 1_000_000_000L
         const val SETTLE_NS = 2_000_000_000L
         /**
          * How long a connected call outlives its path or its signaling. The same
@@ -90,5 +103,5 @@ internal object RestartSupport {
     fun mark(sdp: String): String = if (marked(sdp)) sdp else sdp.trimEnd('\r', '\n') + "\r\n$LINE\r\n"
     fun marked(sdp: String): Boolean = sdp.lineSequence().any { it.trimEnd('\r') == LINE }
     fun strip(sdp: String): String = if (!marked(sdp)) sdp else
-        sdp.split("\r\n").filterNot { it == LINE }.joinToString("\r\n")
+        sdp.split("\n").filterNot { it.trimEnd('\r') == LINE }.joinToString("\n")
 }

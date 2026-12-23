@@ -133,7 +133,10 @@ class CallOrchestrator(
     }
 
     /** This phone's default network moved: the live call's media re-reads its leg over the new one. */
-    fun onNetworkChanged() { activeMedia?.session?.networkChanged() }
+    fun onNetworkChanged() {
+        rtcControl?.networkChanged()
+        activeMedia?.session?.networkChanged()
+    }
 
     /** Ends calls the ledger left `unknown` once no cellular call can still exist.
      *

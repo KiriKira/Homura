@@ -25,6 +25,21 @@ class IceRecoveryTest {
         assertNull(recovery.due(s(30.0)))
     }
 
+    @Test fun anIceFailureOutlivesTheMomentTheConnectionStillSaysConnected() {
+        val recovery = live()
+        recovery.pathFailed(s(10.0))
+        recovery.observe(true, true, s(10.0))
+        assertEquals("ice_failed", recovery.due(s(10.0)))
+        // A path that is still there a second later did not fail after all.
+        recovery.observe(true, true, s(11.0))
+        assertNull(recovery.due(s(11.0)))
+        // One that went and came back is mended, however soon.
+        recovery.pathFailed(s(20.0)); recovery.observe(false, true, s(20.1))
+        assertEquals("ice_failed", recovery.due(s(20.1)))
+        recovery.observe(true, true, s(20.2))
+        assertNull(recovery.due(s(20.2)))
+    }
+
     @Test fun repeatedRestartsWaitForTheOneBeforeAndStopAtTheNodesLimit() {
         val recovery = live()
         recovery.observe(false, true, s(10.0))
@@ -42,6 +57,16 @@ class IceRecoveryTest {
         assertNull(recovery.due(s(100.0)))
     }
 
+    @Test fun aLateAnswerGivesItsGenerationTimeToConnect() {
+        val recovery = live()
+        recovery.observe(false, true, s(10.0)); recovery.started(s(12.0))
+        recovery.answered(s(24.0))
+        assertNull(recovery.due(s(28.9)))
+        assertNotNull(recovery.due(s(29.0)))
+        recovery.networkChanged()
+        assertEquals("a new network does not wait for it", "network_changed", recovery.due(s(24.1)))
+    }
+
     @Test fun aLostPathIsGivenUpAfterThirtySecondsOrTenWithoutRestartsAtBothEnds() {
         for ((supported, limit) in listOf(true to 30.0, false to 10.0)) {
             val recovery = live(supported)
@@ -53,7 +78,7 @@ class IceRecoveryTest {
 
     @Test fun nothingRestartsWithoutThePeersSupport() {
         val recovery = live(supported = false)
-        recovery.networkChanged(); recovery.pathFailed(); recovery.observe(false, true, s(2.0))
+        recovery.networkChanged(); recovery.pathFailed(s(1.5)); recovery.observe(false, true, s(2.0))
         assertNull(recovery.due(s(60.0)))
     }
 
@@ -63,7 +88,8 @@ class IceRecoveryTest {
         assertTrue(marked.endsWith("a=x-gsm-ice-restart:1\r\n"))
         assertTrue(RestartSupport.marked(marked)); assertFalse(RestartSupport.marked(sdp))
         assertEquals(marked, RestartSupport.mark(marked))
-        assertEquals(sdp, RestartSupport.strip(marked)); assertEquals(sdp, RestartSupport.strip(sdp))
+        assertEquals(sdp, RestartSupport.strip(marked)); assertEquals(sdp.replace("\r\n", "\n"), RestartSupport.strip(marked.replace("\r\n", "\n")))
+        assertEquals(sdp, RestartSupport.strip(sdp))
     }
 
     @Test fun redIsPreferredOnlyAroundOpus() {

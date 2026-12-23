@@ -27,7 +27,9 @@ private val SETTING_UP=setOf("reserved","pending_wakeup","ringing","dialing","co
 class GatewayCallControl(private val context: Context, private val orchestrator: CallOrchestrator) : AutoCloseable {
     class Node(val gatewayId: String, val api: MediaApi, val control: RtcCallControl, val primary: Boolean,
                /** The node's API base: media waits on its leg changes when it offers that. */
-               val base: String? = null) {
+               val base: String? = null,
+               /** Ends the node's outstanding leg requests, see [ControlApiClient.abandonLegRequests]. */
+               val abandonLegRequests: () -> Unit = {}) {
         @Volatile var ready = false
         @Volatile var checked = false
         @Volatile var supported = false
@@ -61,6 +63,8 @@ class GatewayCallControl(private val context: Context, private val orchestrator:
     /** Ends any test call before a real cellular call is offered; true once its node has it ended. */
     fun preemptTestCall(timeoutMs:Long=3_000L)=testCalls.preempt(timeoutMs)
     val testCallActive:Boolean get()=testCalls.busy
+    /** The default network moved: signaling stuck on the old one fails now and is sent again. */
+    fun networkChanged(){nodes.values.forEach{it.abandonLegRequests()}}
     fun start(){reconciler.scheduleWithFixedDelay(::reconcile,0,10,TimeUnit.SECONDS)}
     private fun reconcile(){
         if(closed.get())return
@@ -79,7 +83,7 @@ class GatewayCallControl(private val context: Context, private val orchestrator:
                 val bounded=ControlApiClient(context,session.controlBaseUrl,vault,600)
                 try{if(bounded.capabilityFlags().optBoolean("ice_servers_v1"))bounded.rtcRequest("GET","/rtc/ice-servers",null) else null}catch(e:com.callagent.gateway.net.ControlApiException){throw MediaApiException(e.httpStatus,e.code)}
             }
-            val node=Node(session.gatewayId,api,RtcCallControl(api),primary,session.controlBaseUrl)
+            val node=Node(session.gatewayId,api,RtcCallControl(api),primary,session.controlBaseUrl,client::abandonLegRequests)
             nodes[node.gatewayId]=node
             val worker=Executors.newSingleThreadScheduledExecutor{Thread(it,"RTC-Gateway-${node.gatewayId.take(8)}")}
             workers[node.gatewayId]=worker

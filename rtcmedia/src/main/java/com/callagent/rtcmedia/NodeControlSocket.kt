@@ -61,7 +61,7 @@ object NodeControlSocket {
      * socket without the backoff earned on the old network.
      */
     fun networkChanged(){
-        links.forEach{(key,link)->if(links.remove(key,link))link.close()}
+        links.forEach{(key,link)->link.retired=true;if(links.remove(key,link))link.close()}
         retries.keys.forEach{key->retries.computeIfPresent(key){_,old->if(old.imposed>now())old.apply{until=imposed;delay=1000}else null}}
     }
     fun live(base:String,token:String)=links[root(base)]?.let{it.isLive()&&it.identity==identity(token)}==true
@@ -107,6 +107,8 @@ object NodeControlSocket {
     internal fun receiveForTests(base:String,text:String)=links[root(base)]?.receive(text)
     private fun failed(key:String,link:Link){
         link.close();links.remove(key,link)
+        // Its network went, not the node: what was waiting on it earns the new one no backoff.
+        if(link.retired)return
         retries.compute(key){_,old->(old?:Retry()).apply{until=maxOf(until,now()+delay*1_000_000L);delay=(delay*2).coerceAtMost(300000)}}
     }
     private class Link(private val base:String,token:String,initialIdentity:String) {
@@ -119,6 +121,8 @@ object NodeControlSocket {
         @Volatile private var snapshotAt=0L
         @Volatile private var lastLeaseReadAt=0L
         fun isLive()=live
+        /** Closed by [networkChanged]; set before the close wakes what waits on this socket. */
+        @Volatile var retired=false
         @Volatile private var lastUsed=now()
         /** Unused time; never idle while a request waits for its answer. */
         fun idleFor()=if(pending.isNotEmpty())0L else now()-lastUsed

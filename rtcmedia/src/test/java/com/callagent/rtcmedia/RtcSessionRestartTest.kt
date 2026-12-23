@@ -29,6 +29,12 @@ class RtcSessionRestartTest {
         val unreachable = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         /** Kinds whose next ACK is lost after the commit. */
         val loseAck = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        /** The next commands of a kind are refused with these statuses before they reach the leg. */
+        val refusals = java.util.concurrent.ConcurrentHashMap<String, ConcurrentLinkedQueue<Int>>()
+        fun refuse(kind: String, vararg statuses: Int) { refusals[kind] = ConcurrentLinkedQueue(statuses.toList()) }
+        /** Run once, when the next command of a kind arrives and before it is looked at. */
+        val before = java.util.concurrent.ConcurrentHashMap<String, () -> Unit>()
+        val reads = java.util.concurrent.ConcurrentHashMap<String, Int>()
         /** The next reports of cellular audio are answered with these statuses. */
         val activeFailures = ConcurrentLinkedQueue<Int>()
 
@@ -36,10 +42,13 @@ class RtcSessionRestartTest {
             if (side in unreachable) throw MediaApiException(503, "NETWORK_UNAVAILABLE")
             synchronized(this) {
                 when {
-                    path.startsWith("/rtc/legs/") && method == "GET" -> rewrite(read(side))
+                    path == "/rtc/ice-servers" -> { committed.add("ice-servers:$side"); JSONObject().put("ice_servers", JSONArray()) }
+                    path.startsWith("/rtc/legs/") && method == "GET" -> rewrite(read(side)).also { reads.merge(side, 1, Int::plus) }
                     path.startsWith("/rtc/legs/") -> {
+                        before.remove(body!!.getString("kind"))?.invoke()
+                        refusals[body.getString("kind")]?.poll()?.let { throw MediaApiException(it, "REFUSED") }
                         val ack = apply(side, JSONObject(body.toString()))
-                        if (loseAck.remove(body!!.getString("kind"))) throw MediaApiException(503, "NETWORK_UNAVAILABLE")
+                        if (loseAck.remove(body.getString("kind"))) throw MediaApiException(503, "NETWORK_UNAVAILABLE")
                         JSONObject().put("ack", ack)
                     }
                     path.endsWith("/media/active") -> {
@@ -52,10 +61,10 @@ class RtcSessionRestartTest {
             }
         }
         private fun conflict(ok: Boolean) { if (!ok) throw MediaApiException(409, "RTC_CONFLICT") }
-        private fun apply(side: String, c: JSONObject): JSONObject {
+        @Synchronized fun apply(side: String, c: JSONObject): JSONObject {
             val key = side + "/" + c.getString("operation_id"); val digest = c.toString()
             receipts[key]?.let { (before, ack) -> conflict(before == digest); return ack }
-            if (phase == "closed") throw MediaApiException(410, "RTC_CLOSED")
+            if (phase == "closed") throw MediaApiException(410, "RTC_ENDED")
             val kind = c.getString("kind")
             conflict(if (kind == "close") c.getInt("generation") <= generation else c.getInt("generation") == generation)
             if (kind in setOf("offer", "answer", "restart")) conflict(c.getLong("revision") == revision)
@@ -114,7 +123,7 @@ class RtcSessionRestartTest {
             fun reaches(a: FakePeer, b: FakePeer) = a.remote == b.local && b.local.isNotEmpty() && "${b.local}@${world.address[b.side]}" in a.known
             return !closed && !peer.closed && reaches(this, peer) && reaches(peer, this) && world.address.values.none { it == "none" }
         }
-        override val isConnected: Boolean get() = path().also { if (it && !everConnected) { everConnected = true; queue.seal() } }
+        override val isConnected: Boolean get() = path().also { if (it && !everConnected) { everConnected = true; queue.connected() } }
         override val gatheredCandidates = 1
         override val hasQueuedCandidates get() = queue.hasCandidates()
         override fun takeCandidates() = queue.drain()
@@ -126,15 +135,16 @@ class RtcSessionRestartTest {
             session().kick()
             return sdp
         }
-        private fun accept(sdp: String) { assertFalse("WebRTC never sees the marker", RestartSupport.marked(sdp)); remote = IceFragments.of(sdp).single(); known.clear() }
+        private fun accept(sdp: String) { assertFalse("WebRTC never sees the marker", RestartSupport.marked(sdp)); remote = IceFragments.of(sdp).single(); known.clear(); queue.negotiated() }
         override fun offer() = describe()
-        override fun answer(sdp: String): String { accept(sdp); return describe() }
+        @Volatile var renewedRelays = false
+        override fun answer(sdp: String, servers: List<PeerConnection.IceServer>?): String { if (servers != null) renewedRelays = true; accept(sdp); return describe() }
         override fun remoteAnswer(sdp: String) = accept(sdp)
         override fun remoteCandidate(mid: String, index: Int, candidate: String) {
             known.add("${IceFragments.ofCandidate(candidate)}@${candidate.split(' ')[4]}")
         }
         override fun beginGeneration() = queue.restart()
-        override fun restartOffer(servers: List<PeerConnection.IceServer>?) = describe()
+        override fun restartOffer(servers: List<PeerConnection.IceServer>?): String { if (servers != null) renewedRelays = true; return describe() }
         override fun sealCandidates() = queue.seal()
         override fun enableAudio(enabled: Boolean) = Unit
         override fun mute(value: Boolean) = Unit
@@ -214,6 +224,96 @@ class RtcSessionRestartTest {
         host.nativeFailed("ice_failed"); gateway.nativeFailed("ice_failed")
         waitFor("media again") { up(2) }
         assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    /** Waits until [side] reads only every 2 s, then until just after such a read: the longest a cached state can last. */
+    private fun justAfterAThrottledRead(side: String) {
+        waitFor("trickle has ended at both ends") { node.committed.count { it.startsWith("end_of_candidates") } == 2 }
+        Thread.sleep(600)
+        val before = node.reads[side]!!
+        waitFor("the next throttled read") { node.reads[side]!! > before }
+        Thread.sleep(50)
+    }
+
+    @Test fun aLostPathIsSeenAtOnceThoughTheSessionHadSettled() {
+        val (host, gateway) = connected()
+        justAfterAThrottledRead("host")
+        world.address["gateway"] = "home-2"
+        host.kick(); gateway.kick()
+        waitFor("both see it", 0.6) { !host.isConnected && !gateway.isConnected }
+        waitFor("a restart after the 1.5 s grace, not up to 2 s later", 2.2) { node.generation == 2 }
+        waitFor("media again") { up(2) }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun anIceFailureRestartsAtOnceEvenBeforeThePeerReportsTheLostConnection() {
+        val (host, _) = connected()
+        justAfterAThrottledRead("host")
+        // The peer connection still says connected: its state changes after ICE's.
+        host.nativeFailed("ice_failed")
+        waitFor("the restart", 0.6) { node.generation == 2 }
+        waitFor("media again") { up(2) }
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun aGatewayWhoseNetworkMovedSettlesAgain() {
+        val (_, gateway) = connected()
+        justAfterAThrottledRead("gateway")
+        gateway.networkChanged()
+        Thread.sleep(300)
+        val before = node.reads["gateway"]!!
+        Thread.sleep(3000)
+        // It cannot restart itself, so the change must not keep it reading four times a second.
+        assertTrue("${node.reads["gateway"]!! - before} reads", node.reads["gateway"]!! - before <= 3)
+    }
+
+    @Test fun anAnswerRefusedForTheMomentIsSentAgainInsteadOfEndingTheCall() {
+        val (host, _) = connected()
+        // The node limits the gateway while the host renegotiates.
+        node.refuse("answer", 429, 429)
+        world.address["host"] = "mobile"
+        host.networkChanged()
+        waitFor("media over the new network") { up(2) }
+        assertEquals("one answer, made once", 1, node.committed.count { it == "answer:gateway:2" })
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun anAnswerLostForLongerThanItsRetriesIsStillDelivered() {
+        val (host, _) = connected()
+        node.refuse("answer", *IntArray(60) { 503 })
+        world.address["host"] = "mobile"
+        host.networkChanged()
+        waitFor("media over the new network", 20.0) { up(2) }
+        assertEquals(1, node.committed.count { it == "answer:gateway:2" })
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    @Test fun aCallOlderThanItsRelayCredentialsMovesWithFreshOnesAtBothEnds() {
+        val (host, gateway) = connected()
+        host.credentialsAt -= 46 * 60_000_000_000L; gateway.credentialsAt -= 46 * 60_000_000_000L
+        world.address["host"] = "mobile"
+        host.networkChanged()
+        waitFor("media over the new network") { up(2) }
+        assertTrue(world.peers.values.all { it.renewedRelays })
+        assertEquals(1, node.committed.count { it == "ice-servers:host" }); assertEquals(1, node.committed.count { it == "ice-servers:gateway" })
+        assertTrue(failures.toString(), failures.isEmpty())
+    }
+
+    /** The gateway hangs up just before the host's restart reaches the node. */
+    private fun hangUpUnderTheRestart(host: RtcAudioSession) {
+        node.before["restart"] = {
+            node.apply("gateway", JSONObject().put("operation_id", "bye").put("generation", 1).put("revision", 0).put("kind", "close"))
+        }
+        host.networkChanged()
+        waitFor("the call ends", 3.0) { failures.any { it.startsWith("host") } }
+        // The engine asks the call's control state about this one before it calls it a failure.
+        assertEquals("host:server_authorization_closed", failures.first { it.startsWith("host") })
+    }
+    @Test fun aRestartRefusedByAClosedLegReportsTheClosure() = hangUpUnderTheRestart(connected().first)
+    @Test fun aRestartThatConflictsAndThenFindsTheLegClosedReportsTheClosure() {
+        val (host, _) = connected()
+        node.refuse("restart", 409)
+        hangUpUnderTheRestart(host)
     }
 
     @Test fun acknowledgementsLostWithTheOldNetworkRepeatTheSameSteps() {

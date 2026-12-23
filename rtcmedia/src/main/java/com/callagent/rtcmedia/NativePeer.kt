@@ -112,7 +112,7 @@ internal class NativePeer(
                 if (isConnected) {
                     // Nomination succeeded. Seal this generation atomically;
                     // never trickle a later network callback after its END.
-                    localCandidates.seal()
+                    localCandidates.connected()
                     everConnected = true
                     connected.countDown()
                 }
@@ -172,7 +172,12 @@ internal class NativePeer(
         attachControls(checkNotNull(peer.createDataChannel("gsm-controls",DataChannel.Init().apply { ordered=true })))
         return localDescription { peer.createOffer(it,MediaConstraints()) }
     }
-    override fun answer(sdp: String): String {
+    override fun answer(sdp: String, servers: List<PeerConnection.IceServer>?): String {
+        if (servers != null) synchronized(lock) {
+            check(!closed.get()) { "closed" }
+            use(servers)
+        }
+        localCandidates.negotiated()
         setDescription(SessionDescription(SessionDescription.Type.OFFER,sdp),false)
         return localDescription { peer.createAnswer(it,MediaConstraints()) }
     }
@@ -181,13 +186,20 @@ internal class NativePeer(
         // A hangup on another thread disposes the peer under this lock.
         synchronized(lock) {
             check(!closed.get()) { "closed" }
-            servers?.let { if (!peer.setConfiguration(configuration(it))) onEvent("relay_refresh_rejected") }
+            servers?.let(::use)
             peer.restartIce()
         }
         return localDescription { peer.createOffer(it,MediaConstraints()) }
     }
+    /** The next gathering allocates on [servers]. */
+    private fun use(servers: List<PeerConnection.IceServer>) {
+        if (!peer.setConfiguration(configuration(servers))) onEvent("relay_refresh_rejected")
+    }
     override fun sealCandidates() = localCandidates.seal()
-    override fun remoteAnswer(sdp: String) = setDescription(SessionDescription(SessionDescription.Type.ANSWER,sdp),false)
+    override fun remoteAnswer(sdp: String) {
+        localCandidates.negotiated()
+        setDescription(SessionDescription(SessionDescription.Type.ANSWER,sdp),false)
+    }
     override fun remoteCandidate(mid: String, index: Int, candidate: String) {
         check(peer.addIceCandidate(IceCandidate(mid,index,candidate))) { "remote_candidate_rejected" }
     }

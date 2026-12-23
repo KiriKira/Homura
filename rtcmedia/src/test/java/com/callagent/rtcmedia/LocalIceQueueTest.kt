@@ -83,6 +83,21 @@ class LocalIceQueueTest {
         assertFalse(batch.complete)
     }
 
+    @Test fun theOldPathComingBackDoesNotEndTheNewGenerationsCandidates() {
+        val queue = LocalIceQueue<String>()
+        queue.negotiated(); queue.connected()
+        assertTrue(queue.drain().complete)
+        queue.restart(); queue.expect(setOf("new"))
+        assertTrue(queue.add("host", "new"))
+        // The offer is out, its answer is not here yet, and the last generation's path flickers.
+        queue.connected()
+        assertTrue("a slow relay still answers", queue.add("relay", "new"))
+        assertFalse(queue.drain().complete)
+        queue.negotiated(); queue.connected()
+        assertTrue(queue.drain().complete)
+        assertFalse(queue.add("later", "new"))
+    }
+
     @Test fun fragmentsAreReadFromDescriptionsAndCandidates() {
         assertEquals(setOf("abcd", "x/y+"), IceFragments.of("v=0\r\na=ice-ufrag:abcd\r\nm=application 9\r\na=ice-ufrag:x/y+\r\n"))
         assertEquals("ksIE", IceFragments.ofCandidate("candidate:1 1 udp 2113937151 192.0.2.2 50432 typ host generation 1 ufrag ksIE network-cost 999"))

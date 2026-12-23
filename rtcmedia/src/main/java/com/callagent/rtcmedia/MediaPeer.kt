@@ -12,7 +12,8 @@ internal interface MediaPeer : AutoCloseable {
     val hasQueuedCandidates: Boolean
     fun takeCandidates(): LocalIceQueue.Batch<IceCandidate>
     fun offer(): String
-    fun answer(sdp: String): String
+    /** Answers [sdp]; with [servers] over those relays, for an offer that starts a new generation. */
+    fun answer(sdp: String, servers: List<PeerConnection.IceServer>? = null): String
     fun remoteAnswer(sdp: String)
     fun remoteCandidate(mid: String, index: Int, candidate: String)
     /** Forgets the previous generation's local candidates; the next description names the new ones. */

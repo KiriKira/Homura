@@ -8,6 +8,8 @@ internal class LocalIceQueue<T> {
     data class Batch<T>(val candidates: List<T>, val complete: Boolean)
     private val candidates = ArrayDeque<T>()
     private var complete = false
+    /** The peer's description of this generation is in place, or being applied. */
+    private var negotiated = false
     /** Fragments of the current local description; null accepts any candidate. */
     private var fragments: Set<String>? = null
 
@@ -20,8 +22,14 @@ internal class LocalIceQueue<T> {
         return true
     }
     @Synchronized fun seal() { complete = true }
+    /** Call before the peer's description is applied: the path may come up while it is. */
+    @Synchronized fun negotiated() { negotiated = true }
+    /** The path came up: this generation needs no more candidates. While its description is
+     * still awaited it can only be the last generation's path, back after a short gap, and
+     * says nothing about the new one, whose relays may still be answering. */
+    @Synchronized fun connected() { if (negotiated) complete = true }
     /** A new generation: drops what the last one left and takes nothing until [expect]. */
-    @Synchronized fun restart() { candidates.clear(); complete = false; fragments = emptySet() }
+    @Synchronized fun restart() { candidates.clear(); complete = false; negotiated = false; fragments = emptySet() }
     /** Call before the description is applied: gathering starts with it. */
     @Synchronized fun expect(local: Set<String>) { if (fragments != null && local.isNotEmpty()) fragments = local }
     @Synchronized fun hasCandidates(): Boolean = candidates.isNotEmpty()
