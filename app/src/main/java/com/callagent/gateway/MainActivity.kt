@@ -62,10 +62,15 @@ import com.callagent.gateway.sim.SimAutoSync
 import com.callagent.gateway.sim.SimRegistry
 import com.callagent.gateway.sms.SmsOutbox
 import com.callagent.gateway.sms.SmsProviderRecovery
+import com.callagent.gateway.ui.DetailList
+import com.callagent.gateway.ui.GatewayHealth
 import com.callagent.gateway.ui.GatewaySetupCard
 import com.callagent.gateway.ui.GatewaySetupChecklist
 import com.callagent.gateway.ui.GatewayUi
 import com.callagent.gateway.ui.MeshNodesSection
+import com.callagent.gateway.ui.Motion
+import com.callagent.gateway.ui.SignalCard
+import com.callagent.gateway.ui.StatusCard
 import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
@@ -88,11 +93,13 @@ import com.google.android.material.R as MaterialR
 
 /**
  * Homura's only screen: three pages behind a bottom navigation bar (status,
- * call and SMS records, settings) plus the run log, built in code in the
- * same style as the Madoka host app.
+ * call and SMS records, settings), and the pages one goes into from there
+ * (five settings pages and the run log), built in code in the same style as
+ * the Madoka host app.
  *
- * Pages are built once. Status broadcasts and timers refresh only the parts
- * that change, so a refresh never takes focus away from a field being edited.
+ * Pages are built once. Status broadcasts and timers change texts, switches
+ * and colors in place, so a refresh never takes focus away from a field being
+ * edited or moves a list under the finger.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -103,11 +110,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabConfig: ScrollView
     private lateinit var tabLogs: LinearLayout
     private lateinit var bottomNavigation: BottomNavigationView
+    /** Every page by its name, tabs first. */
+    private val pages = LinkedHashMap<String, View>()
     private var currentTab = ""
-    private var logsReturnTab = "config"
+    /** Where "back" leads from a page that is not a tab. */
+    private var returnTab = "config"
+    private var syncingNavigation = false
 
     // ── Status page ──────────────────────────────────────
-    private lateinit var statusPill: TextView
+    private lateinit var statusCard: StatusCard
     private lateinit var homeCallCard: MaterialCardView
     private lateinit var callCardState: TextView
     private lateinit var callCardTimer: TextView
@@ -117,22 +128,33 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnHomeSnoop: MaterialButton
     private lateinit var btnHomeEnd: MaterialButton
     private lateinit var setupCard: GatewaySetupCard
-    private lateinit var homeStatusTiles: LinearLayout
-    private lateinit var netMobileSummary: TextView
-    private lateinit var netWifiSummary: TextView
-    private lateinit var simSummary: TextView
+    private lateinit var mobileCard: SignalCard
+    private lateinit var wifiCard: SignalCard
+    private lateinit var homeSimTile: GatewayUi.LiveTile
     private var permissionNotice: String? = null
 
     // ── Records page ─────────────────────────────────────
     private lateinit var trafficList: LinearLayout
-    /** "all" | "in" | "out" — which calls the records list shows.  A missed call
-     *  is an inbound one that never carried audio, so it belongs under
+    /** "all" | "in" | "out" | "sms" — what the records list shows.  A missed
+     *  call is an inbound one that never carried audio, so it belongs under
      *  Incoming rather than in a category of its own. */
     private var callFilter = "all"
+    /** What the list shows now; the same records are never drawn twice. */
+    private var renderedTraffic: Triple<String, String, List<CallLogEntry>>? = null
 
     // ── Settings page ────────────────────────────────────
-    private lateinit var pairedSummary: LinearLayout
+    /** The pairing form stands here until this phone is paired, then on the server page. */
+    private lateinit var settingsFormSlot: LinearLayout
+    private lateinit var serverFormSlot: LinearLayout
+    private lateinit var pairedGroup: LinearLayout
+    private lateinit var pairedTile: GatewayUi.LiveTile
+    private lateinit var repairTile: GatewayUi.LiveTile
     private lateinit var pairingForm: LinearLayout
+    private lateinit var serverEntry: GatewayUi.LiveTile
+    private lateinit var simEntry: GatewayUi.LiveTile
+    private lateinit var voiceEntry: GatewayUi.LiveTile
+    private lateinit var smsEntry: GatewayUi.LiveTile
+    private lateinit var backgroundEntry: GatewayUi.LiveTile
     private lateinit var controlUrl: TextInputEditText
     private lateinit var controlDeviceName: TextInputEditText
     private lateinit var controlPairingCode: TextInputEditText
@@ -140,13 +162,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controlStatus: TextView
     private var pairingFormOpen = false
     private lateinit var meshNodesSection: MeshNodesSection
+    private lateinit var relayTile: GatewayUi.LiveTile
+    private lateinit var localSimTile: GatewayUi.LiveTile
     private lateinit var simProposeTile: View
     private lateinit var simStatus: TextView
     private lateinit var simBindings: LinearLayout
     private lateinit var simConfirm: MaterialButton
-    private lateinit var voiceTileContainer: LinearLayout
-    private lateinit var smsSettings: LinearLayout
-    private lateinit var backgroundSettings: LinearLayout
+    private lateinit var voiceTile: GatewayUi.LiveTile
+    private lateinit var recoveryTile: GatewayUi.LiveTile
+    private lateinit var scanTile: GatewayUi.LiveTile
+    private lateinit var backgroundSwitch: MaterialSwitch
+    private lateinit var notificationTile: GatewayUi.LiveTile
+    private lateinit var batteryTile: GatewayUi.LiveTile
 
     // ── Logs page ────────────────────────────────────────
     private lateinit var tvLog: TextView
@@ -250,9 +277,13 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState != null) restoreUiState(savedInstanceState)
         restorePendingSmsRecovery(savedInstanceState)
         val restoredTab = savedInstanceState?.getString(STATE_CURRENT_TAB)
-            ?.takeIf { it in setOf("home", "traffic", "config", "logs") } ?: "home"
+            ?.takeIf { it in pages } ?: "home"
         switchTab(restoredTab)
-        if (savedInstanceState != null && restoredTab == "config") queueConfigEditorRestore(savedInstanceState)
+        if (savedInstanceState != null && restoredTab in FORM_TABS) queueConfigEditorRestore(savedInstanceState)
+        savedInstanceState?.getInt(STATE_PAGE_SCROLL_Y, 0)?.takeIf { it > 0 && restoredTab in SETTINGS_PAGES }?.let { y ->
+            val scroll = (pages.getValue(restoredTab) as LinearLayout).getChildAt(1)
+            scroll.post { scroll.scrollTo(0, y) }
+        }
         refreshBackgroundStatus()
         refreshSimSummary()
 
@@ -267,14 +298,23 @@ class MainActivity : AppCompatActivity() {
     // ── Window and pages ─────────────────────────────────
 
     private fun buildWindow() {
-        val pages = FrameLayout(this)
         tabHome = pageScroll(R.id.tabHome).also { it.addView(centered(buildHomePage())) }
         tabTraffic = pageScroll(R.id.tabTraffic).also { it.addView(centered(buildTrafficPage())) }
         tabConfig = pageScroll(R.id.tabConfig).also { it.addView(centered(buildSettingsPage())) }
         tabLogs = buildLogsPage()
-        listOf(tabHome, tabTraffic, tabConfig, tabLogs).forEach {
+        pages["home"] = tabHome
+        pages["traffic"] = tabTraffic
+        pages["config"] = tabConfig
+        pages["logs"] = tabLogs
+        pages["server"] = settingsPage(R.id.pageServer, "服务器与节点", ::buildServerPage)
+        pages["sims"] = settingsPage(R.id.pageSims, "SIM 卡", ::buildSimPage)
+        pages["voice"] = settingsPage(R.id.pageVoice, "远程通话", ::buildVoicePage)
+        pages["sms"] = settingsPage(R.id.pageSms, "短信补收", ::buildSmsPage)
+        pages["background"] = settingsPage(R.id.pageBackground, "后台与权限", ::buildBackgroundPage)
+        val pageFrame = FrameLayout(this)
+        pages.values.forEach {
             it.visibility = View.GONE
-            pages.addView(it, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            pageFrame.addView(it, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
         bottomNavigation = BottomNavigationView(this).apply {
             id = R.id.bottomNavigation
@@ -284,6 +324,7 @@ class MainActivity : AppCompatActivity() {
             // would add the same bottom inset again and stretch the bar.
             ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets -> insets }
             setOnItemSelectedListener { item ->
+                if (syncingNavigation) return@setOnItemSelectedListener true
                 val destination = when (item.itemId) {
                     R.id.navHome -> "home"
                     R.id.navTraffic -> "traffic"
@@ -298,7 +339,7 @@ class MainActivity : AppCompatActivity() {
             id = R.id.rootWindow
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(color(MaterialR.attr.colorSurface))
-            addView(pages, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(pageFrame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(bottomNavigation, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         ViewCompat.setOnApplyWindowInsetsListener(rootWindow) { view, insets ->
@@ -324,10 +365,10 @@ class MainActivity : AppCompatActivity() {
         clipToPadding = false
     }
 
-    /** Page content, width-capped and centered on tablets. */
-    private fun centered(content: LinearLayout): FrameLayout = FrameLayout(this).apply {
+    /** Page content, width-capped and centered on tablets and unfolded phones. */
+    private fun centered(content: View): FrameLayout = FrameLayout(this).apply {
         val widthDp = resources.configuration.screenWidthDp
-        val width = if (widthDp >= 720) dp((widthDp - 48).coerceAtMost(760)) else ViewGroup.LayoutParams.MATCH_PARENT
+        val width = if (widthDp > MAX_CONTENT_DP) dp(MAX_CONTENT_DP) else ViewGroup.LayoutParams.MATCH_PARENT
         addView(content, FrameLayout.LayoutParams(width, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
     }
 
@@ -338,48 +379,34 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildHomePage(): LinearLayout {
         val content = verticalRoot()
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(title("Homura"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        statusPill = MaterialTextView(this).apply {
-            id = R.id.tvHomeStatusPill
-            setTextAppearance(MaterialR.style.TextAppearance_Material3_LabelLarge)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            isClickable = true
-            isFocusable = true
-            minHeight = dp(48)
-            gravity = Gravity.CENTER_VERTICAL
-            setOnClickListener { onStatusPillClicked() }
-        }
-        header.addView(statusPill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(20) })
-        content.addView(header)
-
+        content.addView(title("Homura"))
+        statusCard = StatusCard(this, ::handleHealthAction) { page ->
+            switchTab(when (page) {
+                GatewayHealth.Page.SIMS -> "sims"
+                GatewayHealth.Page.LOGS -> "logs"
+                GatewayHealth.Page.BACKGROUND -> "background"
+            })
+        }.apply { id = R.id.tvHomeStatusPill }
+        content.addView(statusCard, fullWidthParams(bottom = 8))
         content.addView(buildCallCard())
 
         val setup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         setupCard = GatewaySetupCard(setup, ::handleSetupAction)
         content.addView(setup)
 
-        content.addView(GatewayUi.groupHeader(this, "网关状态"))
-        homeStatusTiles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(homeStatusTiles)
-
-        content.addView(GatewayUi.groupHeader(this, "网络"))
-        val mobile = summaryTile(GatewayUi.Position.FIRST, "移动网络", R.drawable.ic_ui_cellular) { showLinkDetails(mobile = true) }
-        netMobileSummary = mobile.second.apply { id = R.id.tvNetMobile }
-        content.addView(mobile.first)
-        val wifi = summaryTile(GatewayUi.Position.LAST, "Wi-Fi", R.drawable.ic_ui_wifi) { showLinkDetails(mobile = false) }
-        netWifiSummary = wifi.second.apply { id = R.id.tvNetWifi }
-        content.addView(wifi.first)
-
-        content.addView(GatewayUi.groupHeader(this, "SIM 卡与短信"))
-        val sim = summaryTile(GatewayUi.Position.FIRST, "SIM 卡", R.drawable.ic_ui_sim) { openSettingsSection(simProposeTile) }
-        simSummary = sim.second.apply { id = R.id.tvSimSummary }
-        content.addView(sim.first)
-        content.addView(smsBackupTile(GatewayUi.Position.LAST, R.id.btnHomeSmsBackup))
+        content.addView(GatewayUi.groupHeader(this, "信号"))
+        val links = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        mobileCard = SignalCard(this, "移动网络", start = true) { showLinkDetails(mobile = true) }
+        mobileCard.valueView.id = R.id.tvNetMobile
+        wifiCard = SignalCard(this, "Wi-Fi", start = false) { showLinkDetails(mobile = false) }
+        wifiCard.valueView.id = R.id.tvNetWifi
+        links.addView(mobileCard, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        links.addView(wifiCard, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { marginStart = dp(2) })
+        content.addView(links)
+        homeSimTile = GatewayUi.LiveTile(this, GatewayUi.Position.LAST, "SIM 卡", R.drawable.ic_ui_sim,
+            GatewayUi.chevron(this)) { switchTab("sims") }
+        homeSimTile.summaryView.id = R.id.tvSimSummary
+        content.addView(homeSimTile.view)
         return content
     }
 
@@ -390,7 +417,7 @@ class MainActivity : AppCompatActivity() {
             cardElevation = 0f
             strokeWidth = 0
             setCardBackgroundColor(color(MaterialR.attr.colorPrimaryContainer))
-            layoutParams = fullWidthParams(top = 4, bottom = 8)
+            layoutParams = fullWidthParams(bottom = 8)
             visibility = View.GONE
         }
         val onContainer = color(MaterialR.attr.colorOnPrimaryContainer)
@@ -453,20 +480,25 @@ class MainActivity : AppCompatActivity() {
             backgroundTintList = ColorStateList.valueOf(color(fillAttr))
             setTextColor(color(MaterialR.attr.colorOnSurface))
             iconTint = ColorStateList.valueOf(color(MaterialR.attr.colorOnSurface))
+            Motion.press(this, 0.95f)
             setOnClickListener { onClick() }
         }
 
     private fun buildTrafficPage(): LinearLayout {
         val content = verticalRoot()
-        content.addView(title("记录"))
+        val header = LinearLayout(this).apply { gravity = Gravity.BOTTOM }
+        header.addView(title("记录"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(iconButton(R.id.btnCfgClearRecents, R.drawable.ic_ui_delete, "清除最近记录") { confirmClearRecents() },
+            LinearLayout.LayoutParams(dp(48), dp(48)).apply { bottomMargin = dp(4) })
+        content.addView(header)
         val filters = ChipGroup(this).apply {
             id = R.id.trafficFilter
             isSingleSelection = true
             isSelectionRequired = true
             layoutParams = fullWidthParams(bottom = 8)
         }
-        listOf(Triple(R.id.btnFilterAll, "全部", "all"), Triple(R.id.btnFilterIncoming, "呼入", "in"),
-            Triple(R.id.btnFilterOutgoing, "呼出", "out")).forEach { (viewId, label, filter) ->
+        listOf(Triple(R.id.btnFilterAll, "全部", "all"), Triple(R.id.btnFilterIncoming, "来电", "in"),
+            Triple(R.id.btnFilterOutgoing, "去电", "out"), Triple(R.id.btnFilterSms, "短信", "sms")).forEach { (viewId, label, filter) ->
             filters.addView(Chip(this, null, MaterialR.attr.chipStyle).apply {
                 id = viewId
                 text = label
@@ -481,84 +513,176 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
         content.addView(trafficList)
-        content.addView(GatewayUi.groupHeader(this, "管理"))
-        content.addView(GatewayUi.tile(this, GatewayUi.Position.SINGLE, "清除最近记录",
-            summary = "从列表移除全部通话和短信记录", icon = R.drawable.ic_ui_delete,
-            onClick = { confirmClearRecents() }).apply { id = R.id.btnCfgClearRecents })
         return content
     }
 
+    /** The settings home: one line per page, and the pairing form while there is nothing else to set. */
     private fun buildSettingsPage(): LinearLayout {
         val content = verticalRoot()
         content.addView(title("设置"))
-
-        content.addView(GatewayUi.groupHeader(this, "服务器与配对"))
-        pairedSummary = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(pairedSummary)
         pairingForm = buildPairingForm()
-        content.addView(pairingForm)
+        settingsFormSlot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(pairingForm) }
+        content.addView(settingsFormSlot, fullWidthParams(bottom = 8))
+
+        fun entry(position: GatewayUi.Position, title: String, icon: Int, page: String, viewId: Int) =
+            GatewayUi.LiveTile(this, position, title, icon, GatewayUi.chevron(this)) { switchTab(page) }
+                .also { it.view.id = viewId; content.addView(it.view) }
+        serverEntry = entry(GatewayUi.Position.FIRST, "服务器与节点", R.drawable.ic_ui_server, "server", R.id.settingsServer)
+        simEntry = entry(GatewayUi.Position.MIDDLE, "SIM 卡", R.drawable.ic_ui_sim, "sims", R.id.settingsSims)
+        voiceEntry = entry(GatewayUi.Position.MIDDLE, "远程通话", R.drawable.call_ui_phone, "voice", R.id.settingsVoice)
+        smsEntry = entry(GatewayUi.Position.MIDDLE, "短信补收", R.drawable.ic_ui_sms, "sms", R.id.settingsSms)
+        backgroundEntry = entry(GatewayUi.Position.LAST, "后台与权限", R.drawable.ic_ui_battery, "background", R.id.settingsBackground)
+
+        content.addView(GatewayUi.groupHeader(this, "备份"))
+        content.addView(smsBackupTile(GatewayUi.Position.FIRST, R.id.btnCfgSmsBackup))
+        content.addView(GatewayUi.tile(this, GatewayUi.Position.LAST, "全量备份与恢复",
+            summary = "设置、配对、SIM 绑定和本机数据，加密存成一个文件",
+            icon = R.drawable.ic_ui_archive, trailing = GatewayUi.chevron(this),
+            onClick = { startActivity(Intent(this, com.callagent.gateway.backup.GatewayFullBackupActivity::class.java)) }
+        ).apply { id = R.id.btnCfgFullBackup })
+
+        content.addView(GatewayUi.groupHeader(this, "关于"))
+        content.addView(GatewayUi.tile(this, GatewayUi.Position.FIRST, "运行日志",
+            summary = "网关、通话与同步的最近事件", icon = R.drawable.ic_ui_logs,
+            trailing = GatewayUi.chevron(this), onClick = { switchTab("logs") }).apply { id = R.id.btnCfgLogs })
+        content.addView(GatewayUi.tile(this, GatewayUi.Position.LAST, "Homura",
+            summary = "SIM 网关 · v${BuildConfig.VERSION_NAME}", icon = R.drawable.ic_ui_info))
+        return content
+    }
+
+    /** A page one goes into: a bar with a way back, and [build]'s content below it. */
+    private fun settingsPage(viewId: Int, title: String, build: (LinearLayout) -> Unit): LinearLayout {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(4), dp(16), dp(24))
+        }
+        build(content)
+        return LinearLayout(this).apply {
+            id = viewId
+            orientation = LinearLayout.VERTICAL
+            addView(centered(pageBar(title, R.id.btnPageBack).apply { setPadding(dp(4), dp(4), dp(8), 0) }),
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(pageScroll(View.NO_ID).apply { addView(centered(content)) },
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+    }
+
+    private fun pageBar(title: String, backId: Int): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(64)
+        addView(iconButton(backId, R.drawable.call_ui_back, "返回") { goBack() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        addView(MaterialTextView(this@MainActivity).apply {
+            text = title
+            setTextAppearance(MaterialR.style.TextAppearance_Material3_TitleLarge)
+            setTextColor(color(MaterialR.attr.colorOnSurface))
+            setPadding(dp(12), 0, dp(8), 0)
+            ViewCompat.setAccessibilityHeading(this, true)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+    }
+
+    private fun buildServerPage(content: LinearLayout) {
+        pairedGroup = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        pairedTile = GatewayUi.LiveTile(this, GatewayUi.Position.FIRST, "", R.drawable.ic_ui_server)
+        pairedGroup.addView(pairedTile.view)
+        repairTile = GatewayUi.LiveTile(this, GatewayUi.Position.LAST, "重新配对", R.drawable.ic_ui_link_off) {
+            pairingFormOpen = !pairingFormOpen
+            renderPairing()
+        }
+        repairTile.summary("换一台服务器会替换现在的配对")
+        repairTile.view.id = R.id.btnControlRepair
+        pairedGroup.addView(repairTile.view)
+        serverFormSlot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        pairedGroup.addView(serverFormSlot, fullWidthParams(top = 8))
+        content.addView(pairedGroup)
 
         content.addView(GatewayUi.groupHeader(this, "其他节点"))
-        content.addView(body("可再连接几台独立服务器（如家里的局域网机器和 VPS）。每条短信都会同时送到所有节点，主手机按节点优先级自动切换且不会重复收到；从任何节点发来的同一条短信只会发送一次。SIM 只需在主节点确认一次。"))
         val mesh = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(mesh)
+        content.addView(note("每条短信会送到所有节点，主手机自动切换，不会重复收到，也不会重复发送。SIM 只需在主节点确认一次。"))
         meshNodesSection = MeshNodesSection(this, mesh,
             deviceName = { controlDeviceName.text.toString().trim().ifEmpty { Build.MODEL ?: "SIM 网关" } },
             onChanged = { GatewayService.startControl(this) })
 
-        content.addView(GatewayUi.groupHeader(this, "TURN 中继"))
-        content.addView(turnRelayTile())
+        content.addView(GatewayUi.groupHeader(this, "网络"))
+        relayTile = GatewayUi.LiveTile(this, GatewayUi.Position.SINGLE, "TURN 中继",
+            com.callagent.rtcmedia.R.drawable.rtc_relay_ic_relay, GatewayUi.chevron(this)) {
+            startActivity(Intent(this, com.callagent.rtcmedia.RelaySettingsActivity::class.java))
+        }
+        relayTile.view.id = R.id.settingsTurnRelay
+        content.addView(relayTile.view)
+    }
 
-        content.addView(GatewayUi.groupHeader(this, "SIM 卡"))
-        content.addView(body("SIM 身份由服务器分配。插卡、拔卡或换卡后，打开 Homura 即自动同步并按卡槽启用；ICCID 与 IMSI 不会上传。"))
-        simProposeTile = GatewayUi.tile(this, GatewayUi.Position.SINGLE, "同步 SIM 列表",
-            summary = "读取本机 SIM，向服务器申请并确认 SIM 身份", icon = R.drawable.ic_ui_sim,
-            trailing = GatewayUi.chevron(this), onClick = { proposeSimBindings() }).apply { id = R.id.btnSimPropose }
+    private fun buildSimPage(content: LinearLayout) {
+        localSimTile = GatewayUi.LiveTile(this, GatewayUi.Position.FIRST, "本机 SIM", R.drawable.ic_ui_sim)
+        content.addView(localSimTile.view)
+        simProposeTile = GatewayUi.tile(this, GatewayUi.Position.LAST, "同步 SIM 列表",
+            summary = "插卡、拔卡或换卡后会自动同步，也可以在这里手动同步", icon = R.drawable.ic_ui_refresh,
+            onClick = { proposeSimBindings() }).apply { id = R.id.btnSimPropose }
         content.addView(simProposeTile)
-        simStatus = body("").apply { id = R.id.tvSimStatus; visibility = View.GONE }
+        simStatus = note("").apply { id = R.id.tvSimStatus; visibility = View.GONE }
         content.addView(simStatus)
         simBindings = LinearLayout(this).apply {
             id = R.id.llSimBindings
             orientation = LinearLayout.VERTICAL
         }
-        content.addView(simBindings)
+        content.addView(simBindings, fullWidthParams(top = 8))
         simConfirm = button("确认所选 SIM").apply {
             id = R.id.btnSimConfirm
             visibility = View.GONE
             setOnClickListener { confirmSimBindings() }
         }
         content.addView(simConfirm)
-
-        content.addView(GatewayUi.groupHeader(this, "远程通话"))
-        voiceTileContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(voiceTileContainer)
-        content.addView(agentVolumeTile())
-        content.addView(silenceHandsetTile())
-
-        content.addView(GatewayUi.groupHeader(this, "短信"))
-        smsSettings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(smsSettings)
-
-        content.addView(GatewayUi.groupHeader(this, "后台运行与权限"))
-        backgroundSettings = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(backgroundSettings)
-
-        content.addView(GatewayUi.groupHeader(this, "关于"))
-        content.addView(GatewayUi.tile(this, GatewayUi.Position.FIRST, "Homura",
-            summary = "SIM 网关 · v${BuildConfig.VERSION_NAME}", icon = R.drawable.ic_ui_info))
-        content.addView(GatewayUi.tile(this, GatewayUi.Position.LAST, "运行日志",
-            summary = "网关、通话与同步的最近事件", icon = R.drawable.ic_ui_logs,
-            trailing = GatewayUi.chevron(this), onClick = { switchTab("logs") }).apply { id = R.id.btnCfgLogs })
-        return content
+        content.addView(note("SIM 身份由服务器分配，ICCID 与 IMSI 不会上传。"))
     }
 
-    /** The relay settings entry; [onResume] swaps in a fresh one after the page is left. */
-    private fun turnRelayTile(): View = GatewayUi.tile(this, GatewayUi.Position.SINGLE, "TURN 中继",
-        summary = com.callagent.rtcmedia.RelaySettingsActivity.summary(this),
-        icon = com.callagent.rtcmedia.R.drawable.rtc_relay_ic_relay,
-        trailing = GatewayUi.chevron(this),
-        onClick = { startActivity(Intent(this, com.callagent.rtcmedia.RelaySettingsActivity::class.java)) }
-    ).apply { id = R.id.settingsTurnRelay }
+    private fun buildVoicePage(content: LinearLayout) {
+        voiceTile = GatewayUi.LiveTile(this, GatewayUi.Position.FIRST, "", R.drawable.call_ui_phone,
+            trailing = GatewayUi.chevron(this)) {
+            if (!voiceRunning) openGatewayDiagnostics()
+        }
+        content.addView(voiceTile.view)
+        content.addView(agentVolumeTile())
+        content.addView(silenceHandsetTile())
+    }
+
+    private fun buildSmsPage(content: LinearLayout) {
+        recoveryTile = GatewayUi.LiveTile(this, GatewayUi.Position.FIRST, "短信补收", R.drawable.ic_ui_sms,
+            trailing = GatewayUi.chevron(this)) {
+            if (runCatching { SmsProviderRecovery.status(this).configured }.getOrDefault(false)) return@LiveTile
+            offerSmsRecovery()
+        }
+        recoveryTile.view.id = R.id.btnEnableSmsRecovery
+        content.addView(recoveryTile.view)
+        scanTile = GatewayUi.LiveTile(this, GatewayUi.Position.LAST, "立即补收并同步", R.drawable.ic_ui_refresh) {
+            if (!recoveryBusy.get() && runCatching { SmsProviderRecovery.status(this).configured }.getOrDefault(false)) scanSmsRecovery()
+        }
+        scanTile.view.id = R.id.btnScanSmsRecovery
+        content.addView(scanTile.view)
+        content.addView(note("Homura 没在运行时，短信只存在系统收件箱里。补收会把它们读出来并送到服务器。"))
+    }
+
+    private fun buildBackgroundPage(content: LinearLayout) {
+        backgroundSwitch = MaterialSwitch(this).apply {
+            id = R.id.swBackgroundEnabled
+            isSaveEnabled = false
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        content.addView(switchTile(GatewayUi.Position.FIRST, "后台运行",
+            "开机或被系统停止后自动恢复同步。通话需在诊断后手动启动。", R.drawable.ic_ui_refresh, backgroundSwitch) {
+            setBackgroundEnabled(!backgroundSwitch.isChecked)
+        })
+        notificationTile = GatewayUi.LiveTile(this, GatewayUi.Position.MIDDLE, "通知", R.drawable.ic_ui_notifications,
+            GatewayUi.chevron(this)) { openNotificationPermission() }
+        notificationTile.view.id = R.id.btnOpenNotificationSettings
+        content.addView(notificationTile.view)
+        batteryTile = GatewayUi.LiveTile(this, GatewayUi.Position.LAST, "电池优化", R.drawable.ic_ui_battery,
+            GatewayUi.chevron(this)) { GatewayBackgroundRuntime.openBatterySettings(this) }
+        batteryTile.view.id = R.id.btnOpenBatterySettings
+        content.addView(batteryTile.view)
+    }
 
     private fun buildPairingForm(): LinearLayout {
         val form = LinearLayout(this).apply {
@@ -567,7 +691,7 @@ class MainActivity : AppCompatActivity() {
             background = GatewayUi.tileBackground(this@MainActivity, GatewayUi.Position.SINGLE)
             layoutParams = GatewayUi.tileParams(this@MainActivity, GatewayUi.Position.SINGLE)
         }
-        form.addView(body("在服务器上为这台 SIM 网关生成一次性 gateway 配对码，再填写服务器地址完成配对。", selectable = false))
+        form.addView(body("在服务器上生成一次性的 gateway 配对码，填到这里。", selectable = false))
         val urlField = inputField("服务器地址（http:// 或 https://）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         controlUrl = (urlField.editText as TextInputEditText).apply {
             id = R.id.etControlUrl
@@ -633,7 +757,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(slider: Slider) = applyCallAudioSettings()
             })
         })
-        tile.addView(GatewayUi.subtitle(this, "蜂窝通话另一方听到的音量。0 为设备默认值，每一级约增减三分之一。对方说声音小就调高，出现失真就调低。", lines = 4))
+        tile.addView(GatewayUi.subtitle(this, "0 为默认，每一级约三分之一。对方说声音小就调高，失真就调低。", lines = 4))
         return tile
     }
 
@@ -647,7 +771,7 @@ class MainActivity : AppCompatActivity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         return switchTile(GatewayUi.Position.LAST, "通话时静音本机",
-            "关闭本机麦克风并把听筒调到最低，避免回音。若开启后对方听不到主手机的声音，请关闭此项。",
+            "关闭本机麦克风和听筒，避免回音。对方听不到主手机的声音时，请关闭此项。",
             R.drawable.call_ui_mic, switch) {
             switch.isChecked = !switch.isChecked
             getSharedPreferences("gateway", MODE_PRIVATE).edit().putBoolean("silence_handset", switch.isChecked).apply()
@@ -659,21 +783,9 @@ class MainActivity : AppCompatActivity() {
         val page = LinearLayout(this).apply {
             id = R.id.tabLogs
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(4), dp(16), dp(12))
+            setPadding(dp(4), dp(4), dp(8), dp(12))
         }
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(64)
-        }
-        bar.addView(iconButton(R.id.btnLogsBack, R.drawable.call_ui_back, "返回") { switchTab(logsReturnTab) },
-            LinearLayout.LayoutParams(dp(48), dp(48)))
-        bar.addView(MaterialTextView(this).apply {
-            text = "运行日志"
-            setTextAppearance(MaterialR.style.TextAppearance_Material3_TitleLarge)
-            setTextColor(color(MaterialR.attr.colorOnSurface))
-            setPadding(dp(12), 0, dp(8), 0)
-        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val bar = pageBar("运行日志", R.id.btnLogsBack)
         bar.addView(iconButton(R.id.btnLogsCopy, R.drawable.ic_ui_copy, "复制日志") { copyLog() },
             LinearLayout.LayoutParams(dp(48), dp(48)))
         bar.addView(iconButton(R.id.btnLogsClear, R.drawable.ic_ui_delete, "清除日志") { clearLog() },
@@ -692,7 +804,10 @@ class MainActivity : AppCompatActivity() {
             background = GatewayUi.tileBackground(this@MainActivity, GatewayUi.Position.SINGLE)
             addView(tvLog)
         }
-        page.addView(svLog, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        page.addView(svLog, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+            marginStart = dp(12)
+            marginEnd = dp(8)
+        })
         return page
     }
 
@@ -718,48 +833,56 @@ class MainActivity : AppCompatActivity() {
     /** Show one of the pages and keep the bottom navigation in sync. */
     private fun switchTab(tab: String) {
         if (tab == currentTab) return
-        if (tab == "logs" && currentTab.isNotBlank() && currentTab != "logs") logsReturnTab = currentTab
+        val previous = currentTab
+        if (tab !in TABS && previous.isNotBlank()) returnTab = if (previous in TABS) previous else "config"
         currentTab = tab
-        tabHome.visibility = if (tab == "home") View.VISIBLE else View.GONE
-        tabTraffic.visibility = if (tab == "traffic") View.VISIBLE else View.GONE
-        tabConfig.visibility = if (tab == "config") View.VISIBLE else View.GONE
-        tabLogs.visibility = if (tab == "logs") View.VISIBLE else View.GONE
+        pages.forEach { (name, page) -> page.visibility = if (name == tab) View.VISIBLE else View.GONE }
         val selectedId = when (tab) {
+            "home" -> R.id.navHome
             "traffic" -> R.id.navTraffic
-            "config", "logs" -> R.id.navSettings
-            else -> R.id.navHome
+            else -> R.id.navSettings
         }
-        if (bottomNavigation.selectedItemId != selectedId) bottomNavigation.selectedItemId = selectedId
+        if (bottomNavigation.selectedItemId != selectedId) {
+            syncingNavigation = true
+            bottomNavigation.selectedItemId = selectedId
+            syncingNavigation = false
+        }
+        if (previous.isNotBlank()) Motion.enter(pages.getValue(tab), when {
+            tab !in TABS -> Motion.Enter.FORWARD
+            previous !in TABS && tab == returnTab -> Motion.Enter.BACKWARD
+            else -> Motion.Enter.FADE
+        })
         when (tab) {
             "home" -> refreshNetworkInfo()
             "traffic" -> renderTraffic()
-            "config" -> {
-                meshNodesSection.render()
-                refreshSettings()
-            }
             // The view scrolls as lines arrive, but only while it is visible;
             // opening it has to jump to the newest entry itself.
             "logs" -> svLog.post { svLog.fullScroll(ScrollView.FOCUS_DOWN) }
+            else -> {
+                if (tab == "server") meshNodesSection.render()
+                refreshSettings()
+            }
         }
     }
 
-    /** Open settings and bring one section into view, so a setup step lands on its controls. */
-    private fun openSettingsSection(target: View) {
-        switchTab("config")
-        tabConfig.post {
-            val bounds = android.graphics.Rect()
-            target.getDrawingRect(bounds)
-            runCatching { tabConfig.offsetDescendantRectToMyCoords(target, bounds) }
-            tabConfig.smoothScrollTo(0, (bounds.top - dp(24)).coerceAtLeast(0))
-        }
+    /** Bring up the pairing form, wherever it stands now. */
+    private fun openPairing() {
+        pairingFormOpen = true
+        renderPairing()
+        val unpaired = CredentialStore.load(this) == null
+        switchTab(if (unpaired) "config" else "server")
+        // The form is the first thing on that page, which may have been left further down.
+        if (unpaired) tabConfig.scrollTo(0, 0)
     }
+
+    private fun goBack() = switchTab(returnTab)
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        when {
-            currentTab == "logs" -> switchTab(logsReturnTab)
-            currentTab != "home" -> switchTab("home")
-            else -> super.onBackPressed()
+        when (currentTab) {
+            "home" -> super.onBackPressed()
+            "traffic", "config" -> switchTab("home")
+            else -> goBack()
         }
     }
 
@@ -774,15 +897,18 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_CURRENT_TAB, currentTab)
-        outState.putString(STATE_LOGS_RETURN_TAB, logsReturnTab)
+        outState.putString(STATE_LOGS_RETURN_TAB, returnTab)
         outState.putString(STATE_CALL_FILTER, callFilter)
         // The pairing code is a one-time secret and is never saved.
         outState.putString(STATE_CONTROL_URL, controlUrl.text.toString())
         outState.putString(STATE_CONTROL_DEVICE_NAME, controlDeviceName.text.toString())
         outState.putBoolean(STATE_PAIRING_FORM_OPEN, pairingFormOpen)
         outState.putInt(STATE_CFG_SCROLL_Y, tabConfig.scrollY)
+        if (currentTab in SETTINGS_PAGES) {
+            outState.putInt(STATE_PAGE_SCROLL_Y, (pages.getValue(currentTab) as LinearLayout).getChildAt(1).scrollY)
+        }
         val focusedField = rootWindow.findFocus() as? EditText
-        if (currentTab == "config" && focusedField != null && focusedField.id in CONFIG_RESTORABLE_FOCUS_FIELD_IDS) {
+        if (currentTab in FORM_TABS && focusedField != null && focusedField.id in CONFIG_RESTORABLE_FOCUS_FIELD_IDS) {
             outState.putInt(STATE_CONFIG_FOCUSED_FIELD_ID, focusedField.id)
             outState.putInt(STATE_CONFIG_SELECTION_START, focusedField.selectionStart.coerceAtLeast(0))
             outState.putInt(STATE_CONFIG_SELECTION_END, focusedField.selectionEnd.coerceAtLeast(0))
@@ -796,13 +922,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreUiState(state: Bundle) {
-        logsReturnTab = state.getString(STATE_LOGS_RETURN_TAB)?.takeIf { it in setOf("home", "traffic", "config") } ?: "config"
-        callFilter = state.getString(STATE_CALL_FILTER)?.takeIf { it in setOf("all", "in", "out") } ?: "all"
-        listOf(R.id.btnFilterAll to "all", R.id.btnFilterIncoming to "in", R.id.btnFilterOutgoing to "out")
+        returnTab = state.getString(STATE_LOGS_RETURN_TAB)?.takeIf { it in TABS } ?: "config"
+        callFilter = state.getString(STATE_CALL_FILTER)?.takeIf { it in setOf("all", "in", "out", "sms") } ?: "all"
+        listOf(R.id.btnFilterAll to "all", R.id.btnFilterIncoming to "in", R.id.btnFilterOutgoing to "out", R.id.btnFilterSms to "sms")
             .forEach { (viewId, filter) -> findViewById<Chip>(viewId).isChecked = filter == callFilter }
         state.getString(STATE_CONTROL_URL)?.let { controlUrl.setText(it) }
         state.getString(STATE_CONTROL_DEVICE_NAME)?.let { controlDeviceName.setText(it) }
         pairingFormOpen = state.getBoolean(STATE_PAIRING_FORM_OPEN)
+        renderPairing()
         tabConfig.post { tabConfig.scrollTo(0, state.getInt(STATE_CFG_SCROLL_Y, 0)) }
     }
 
@@ -875,11 +1002,6 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (SmsProviderRecovery.status(this).configured) scanSmsRecovery()
-        findViewById<View>(R.id.settingsTurnRelay)?.let { tile ->
-            val parent = tile.parent as? ViewGroup
-            val index = parent?.indexOfChild(tile) ?: -1
-            if (parent != null && index >= 0) { parent.removeViewAt(index); parent.addView(turnRelayTile(), index) }
-        }
         val filter = IntentFilter().apply {
             addAction(GatewayService.STATUS_ACTION)
             addAction(GatewayService.LOG_ACTION)
@@ -904,10 +1026,8 @@ class MainActivity : AppCompatActivity() {
             callTimerRunnable.run()
         }
         if (currentTab == "traffic") renderTraffic()
-        if (currentTab == "config") {
-            meshNodesSection.render()
-            refreshSettings()
-        }
+        if (currentTab == "server") meshNodesSection.render()
+        if (currentTab in SETTINGS_PAGES || currentTab == "config") refreshSettings()
         mainHandler.removeCallbacks(netRunnable)
         netRunnable.run()
         refreshBackgroundStatus()
@@ -956,124 +1076,82 @@ class MainActivity : AppCompatActivity() {
     // ── Status page ──────────────────────────────────────
 
     private fun refreshBackgroundStatus() {
-        val status = runCatching { GatewayBackgroundRuntime.snapshot(this) }.getOrNull()
-        renderStatusPill(status)
-        renderHomeStatusTiles(status)
-        refreshSetupChecklist(status)
-        if (currentTab == "config") refreshSettings(status)
+        val status = readBackgroundStatus()
+        refreshOverview(status)
+        if (currentTab in SETTINGS_PAGES || currentTab == "config") refreshSettings(status)
     }
 
-    private fun renderStatusPill(status: BackgroundStatus?) {
-        val paired = CredentialStore.load(this) != null
-        val (text, good) = when {
-            !paired -> "● 未配对" to false
-            callControlReady -> "● 通话就绪" to true
-            voiceRunning -> "● 通话连接中" to false
-            status?.running == true -> "● 短信在线" to true
-            else -> "● 未运行" to false
-        }
-        statusPill.text = text
-        statusPill.setTextColor(color(if (good) MaterialR.attr.colorOnTertiaryContainer else MaterialR.attr.colorOnErrorContainer))
-        statusPill.background = GatewayUi.pill(this,
-            if (good) MaterialR.attr.colorTertiaryContainer else MaterialR.attr.colorErrorContainer)
-    }
+    private fun readBackgroundStatus(): BackgroundStatus? = runCatching { GatewayBackgroundRuntime.snapshot(this) }.getOrNull()
 
-    private fun onStatusPillClicked() {
-        when {
-            CredentialStore.load(this) == null -> openSettingsSection(pairingForm)
-            callControlReady -> Toast.makeText(this, "通话控制已就绪", Toast.LENGTH_SHORT).show()
-            !voiceRunning -> Toast.makeText(this, "语音未启动。可在“网关状态”中运行设备诊断后启动。", Toast.LENGTH_LONG).show()
-            !GatewayBackgroundRuntime.allowedRecovery(this) ->
-                Toast.makeText(this, "请先在设置中重新启用后台运行", Toast.LENGTH_LONG).show()
-            else -> {
-                appendLog("Reconnect requested")
-                Toast.makeText(this, "正在重新连接…", Toast.LENGTH_SHORT).show()
-                startService(Intent(this, GatewayService::class.java).apply { action = GatewayService.ACTION_RECONNECT })
-            }
-        }
-    }
-
-    private fun renderHomeStatusTiles(status: BackgroundStatus?) {
-        homeStatusTiles.removeAllViews()
-        val connection = if (status == null) "暂时无法读取，请稍后重试或查看运行日志" else buildString {
-            append(when {
-                status.running -> "正在运行"
-                status.enabled -> "已启用，等待系统启动"
-                else -> "未运行"
-            })
-            append(" · ")
-            append(localizedBackgroundConnection(status.connectionLabel))
-            status.lastSyncAt?.let {
-                append("\n最近同步：")
-                append(SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(it)))
-            }
-        }
-        homeStatusTiles.addView(GatewayUi.tile(this, GatewayUi.Position.FIRST, "后台同步", summary = connection,
-            icon = R.drawable.ic_ui_refresh, trailing = GatewayUi.chevron(this),
-            onClick = { openSettingsSection(backgroundSettings) }))
-        val voiceSummary = when {
-            callControlReady -> "通话控制已就绪 · WebRTC 语音"
-            voiceRunning -> "通话控制正在连接；若长时间未就绪，请查看运行日志"
-            CredentialStore.load(this) == null -> "配对后可启用远程通话"
-            else -> "未启动。需要 root/Magisk 与可用的通话音频路由；仅收发短信可跳过"
-        }
-        val start = if (!voiceRunning && CredentialStore.load(this) != null) {
-            MaterialButton(this, null, MaterialR.attr.materialButtonOutlinedStyle).apply {
-                id = R.id.btnStartGatewayDiagnostics
-                text = "诊断并启动"
-                isAllCaps = false
-                cornerRadius = dp(24)
-                setOnClickListener { openGatewayDiagnostics() }
-            }
-        } else null
-        val issue = status?.issue?.takeIf { it.isNotBlank() }?.let(::localizedBackgroundIssue)
-        homeStatusTiles.addView(GatewayUi.tile(this,
-            if (issue == null && permissionNotice == null) GatewayUi.Position.LAST else GatewayUi.Position.MIDDLE,
-            "远程通话", summary = voiceSummary, icon = R.drawable.call_ui_phone, trailing = start))
-        val notes = listOfNotNull(issue, permissionNotice)
-        notes.forEachIndexed { index, note ->
-            homeStatusTiles.addView(GatewayUi.tile(this,
-                if (index == notes.lastIndex) GatewayUi.Position.LAST else GatewayUi.Position.MIDDLE,
-                note, icon = R.drawable.ic_ui_info).apply {
-                ((getChildAt(1) as? LinearLayout)?.getChildAt(0) as? TextView)?.apply {
-                    maxLines = 6
-                    setTextColor(color(androidx.appcompat.R.attr.colorError))
-                }
-            })
-        }
-    }
-
-    /** Rebuild the guided setup card from local state; cheap enough to run on every status refresh. */
-    private fun refreshSetupChecklist(background: BackgroundStatus? =
-        runCatching { GatewayBackgroundRuntime.snapshot(this) }.getOrNull()) {
+    /** The status card and the steps below it, from local state; cheap enough to run on every status refresh. */
+    private fun refreshOverview(status: BackgroundStatus? = readBackgroundStatus()) {
         val smsGranted = listOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.SEND_SMS,
             Manifest.permission.RECEIVE_SMS).all {
             ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
         }
-        setupCard.render(GatewaySetupChecklist.build(GatewaySetupChecklist.Input(
-            paired = CredentialStore.load(this) != null,
+        val paired = CredentialStore.load(this) != null
+        val checklist = GatewaySetupChecklist.build(GatewaySetupChecklist.Input(
+            paired = paired,
             smsPermissionsGranted = smsGranted,
             activeSimCount = setupActiveSimCount,
             detectedSimCount = setupDetectedSimCount,
             proposalPending = pendingMappingProposal != null,
-            backgroundEnabled = background?.enabled == true,
-            backgroundRunning = background?.running == true,
-            notificationsEnabled = background?.notificationsEnabled == true,
-            batteryExempt = background?.batteryExempt == true,
+            backgroundEnabled = status?.enabled == true,
+            backgroundRunning = status?.running == true,
+            notificationsEnabled = status?.notificationsEnabled == true,
+            batteryExempt = status?.batteryExempt == true,
             voiceRunning = voiceRunning,
             callControlReady = callControlReady
+        ))
+        val connection = status?.let {
+            listOfNotNull(localizedBackgroundConnection(it.connectionLabel), it.lastSyncAt?.let(::syncedAt)).joinToString(" · ")
+        }.orEmpty()
+        val trouble = GatewayHealth.troubleOf(status?.running == true, status?.issue)
+        statusCard.show(GatewayHealth.of(GatewayHealth.Input(
+            paired = paired,
+            readable = status != null,
+            backgroundEnabled = status?.enabled == true,
+            backgroundRunning = status?.running == true,
+            voiceRunning = voiceRunning,
+            callControlReady = callControlReady,
+            stepsLeft = checklist.left,
+            connection = connection,
+            trouble = trouble
         )))
+        // While unpaired, or in trouble, the card itself says so; a second notice would repeat it.
+        val issue = status?.issue?.takeIf { paired && trouble == GatewayHealth.Trouble.NONE && it.isNotBlank() }?.let(::localizedBackgroundIssue)
+        setupCard.render(checklist.todo, listOfNotNull(issue, permissionNotice))
+    }
+
+    private fun syncedAt(time: Long): String {
+        val clock = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(time))
+        val day = dayGroup(time)
+        return if (day == "今天") "$clock 同步过" else "$day $clock 同步过"
+    }
+
+    private fun handleHealthAction(action: GatewayHealth.Action) {
+        when (action) {
+            GatewayHealth.Action.PAIR -> openPairing()
+            GatewayHealth.Action.ENABLE_BACKGROUND -> setBackgroundEnabled(true)
+            GatewayHealth.Action.RECONNECT -> {
+                if (!GatewayBackgroundRuntime.allowedRecovery(this)) {
+                    Toast.makeText(this, "请先在设置中重新启用后台运行", Toast.LENGTH_LONG).show()
+                    return
+                }
+                appendLog("Reconnect requested")
+                Toast.makeText(this, "正在重新连接…", Toast.LENGTH_SHORT).show()
+                startService(Intent(this, GatewayService::class.java).apply { this.action = GatewayService.ACTION_RECONNECT })
+            }
+            GatewayHealth.Action.NONE -> Unit
+        }
     }
 
     private fun handleSetupAction(action: GatewaySetupChecklist.Action) {
         when (action) {
-            GatewaySetupChecklist.Action.OPEN_PAIRING -> {
-                pairingFormOpen = true
-                openSettingsSection(pairingForm)
-            }
+            GatewaySetupChecklist.Action.OPEN_PAIRING -> openPairing()
             GatewaySetupChecklist.Action.OPEN_SIMS -> {
                 requestSmsPermissions()
-                openSettingsSection(simProposeTile)
+                switchTab("sims")
             }
             GatewaySetupChecklist.Action.ENABLE_BACKGROUND -> setBackgroundEnabled(true)
             GatewaySetupChecklist.Action.OPEN_BATTERY -> GatewayBackgroundRuntime.openBatterySettings(this)
@@ -1092,10 +1170,9 @@ class MainActivity : AppCompatActivity() {
             "GSM_RINGING" -> callIncoming = true
             "GSM_DIALING" -> callIncoming = false
         }
-        renderStatusPill(runCatching { GatewayBackgroundRuntime.snapshot(this) }.getOrNull())
         val inCall = state in CALL_STATES
         if (!inCall) {
-            homeCallCard.visibility = View.GONE
+            Motion.reveal(homeCallCard, false)
             callStartTime = 0L
             mainHandler.removeCallbacks(callTimerRunnable)
             // Mute and the monitor are per call; do not carry them into the next one.
@@ -1105,15 +1182,15 @@ class MainActivity : AppCompatActivity() {
             if (previous in CALL_STATES) renderTraffic()
             return
         }
-        homeCallCard.visibility = View.VISIBLE
+        Motion.reveal(homeCallCard, true)
         val number = GsmCallManager.currentNumber?.takeIf { it.isNotBlank() } ?: info
         callCardNumber.text = number.ifBlank { "未知号码" }
-        val direction = if (callIncoming) "呼入" else "呼出"
+        val direction = if (callIncoming) "来电" else "去电"
         callCardState.text = when (state) {
-            "GSM_RINGING" -> "● 来电 · 等待主手机接听"
-            "GSM_DIALING" -> "● 正在呼叫"
-            "BRIDGED" -> "● 正在通话 · $direction"
-            else -> "● 正在结束"
+            "GSM_RINGING" -> "来电 · 等待主手机接听"
+            "GSM_DIALING" -> "正在呼叫"
+            "BRIDGED" -> "正在通话 · $direction"
+            else -> "正在结束"
         }
         callCardDetail.text = "WebRTC 语音 · 服务器通话控制"
         if (state == "BRIDGED") {
@@ -1160,7 +1237,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun endCall() {
         if (GsmCallManager.activeCall != null) {
-            callCardState.text = "● 正在结束"
+            callCardState.text = "正在结束"
             GsmCallManager.hangupCall()
         }
     }
@@ -1188,7 +1265,7 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("MissingPermission")
     private fun refreshNetworkInfo() {
-        netMobileSummary.text = try {
+        try {
             val tm = getSystemService(TELEPHONY_SERVICE) as TelephonyManager
             val name = tm.networkOperatorName?.ifEmpty { "无服务" } ?: "无服务"
             val type = when (tm.dataNetworkType) {
@@ -1199,16 +1276,16 @@ class MainActivity : AppCompatActivity() {
                 TelephonyManager.NETWORK_TYPE_UMTS -> "3G"
                 TelephonyManager.NETWORK_TYPE_EDGE,
                 TelephonyManager.NETWORK_TYPE_GPRS -> "2G"
-                TelephonyManager.NETWORK_TYPE_UNKNOWN -> "—"
-                else -> "?"
+                else -> null
             }
-            val dbm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) signalDbm(tm.signalStrength) else null
-            if (dbm != null && dbm != Int.MAX_VALUE) "$type · $name · ${dbm} dBm" else "$type · $name"
+            val strength = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) tm.signalStrength else null
+            val dbm = signalDbm(strength)?.takeIf { it != Int.MAX_VALUE }
+            mobileCard.show(strength?.level, name, listOfNotNull(type, dbm?.let { "$it dBm" }).joinToString(" · "))
         } catch (_: Exception) {
-            "无法读取"
+            mobileCard.show(null, "无法读取", "")
         }
 
-        netWifiSummary.text = try {
+        try {
             val wm = applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager
             val cm = getSystemService(ConnectivityManager::class.java)
             val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
@@ -1216,29 +1293,29 @@ class MainActivity : AppCompatActivity() {
             @Suppress("DEPRECATION")
             val info = wm.connectionInfo
             when {
-                !wm.isWifiEnabled -> "已关闭"
+                !wm.isWifiEnabled -> wifiCard.show(null, "已关闭", "")
                 // networkId is NOT a connectivity test: without location
                 // permission getConnectionInfo() comes back redacted with
                 // networkId = -1 even on a healthy connection.  Connectivity
                 // comes from NetworkCapabilities; link metrics are not
                 // location-gated and are still readable here.
-                !onWifi -> "未连接"
+                !onWifi -> wifiCard.show(null, "未连接", "")
                 else -> {
                     @Suppress("DEPRECATION")
                     val raw = info?.ssid?.trim('"').orEmpty()
-                    val ssid = if (raw.isEmpty() || raw.contains("unknown", true)) "Wi-Fi" else raw
+                    val ssid = if (raw.isEmpty() || raw.contains("unknown", true)) "已连接" else raw
                     @Suppress("DEPRECATION")
                     val freq = info?.frequency ?: 0
                     @Suppress("DEPRECATION")
-                    val speed = info?.linkSpeed ?: -1
-                    @Suppress("DEPRECATION")
                     val rssi = info?.rssi ?: 0
                     val band = if (freq > 4000) "5 GHz" else "2.4 GHz"
-                    if (speed > 0) "$ssid · $band · ${speed} Mbps · ${rssi} dBm" else "$ssid · $band · ${rssi} dBm"
+                    @Suppress("DEPRECATION")
+                    val level = android.net.wifi.WifiManager.calculateSignalLevel(rssi, 5)
+                    wifiCard.show(level, ssid, "$band · $rssi dBm")
                 }
             }
         } catch (_: Exception) {
-            "无法读取"
+            wifiCard.show(null, "无法读取", "")
         }
     }
 
@@ -1248,93 +1325,91 @@ class MainActivity : AppCompatActivity() {
      * as they arrive, so the dialog is never blank while a ping runs.
      */
     private fun showLinkDetails(mobile: Boolean) {
-        val body = monospace(if (mobile) mobileDetailsFast() else wifiDetailsFast())
+        val details = DetailList(this).apply { rows(if (mobile) mobileDetailsFast() else wifiDetailsFast()) }
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(if (mobile) "移动网络" else "Wi-Fi")
-            .setView(ScrollView(this).apply { addView(body) })
+            .setView(ScrollView(this).apply { addView(details) })
             .setPositiveButton("关闭", null)
             .show()
 
-        fun append(line: String) = runOnUiThread { if (dialog.isShowing) body.append(line) }
+        fun add(change: DetailList.() -> Unit) = runOnUiThread { if (dialog.isShowing) details.change() }
 
         Thread({
             if (mobile) {
                 // Cell identity is location data as far as Android is
                 // concerned: the only way to read it is getAllCellInfo() with
                 // an explicitly granted ACCESS_FINE_LOCATION.
-                append("\n" + describeCells())
+                val cells = describeCells()
+                add { cells.forEach { (title, rows) -> section(title); rows(rows) } }
             } else {
                 val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                 val gw = connectivity.getLinkProperties(connectivity.activeNetwork)?.routes
                     ?.firstOrNull { it.isDefaultRoute && it.gateway?.isAnyLocalAddress == false }?.gateway?.hostAddress.orEmpty()
                 // MAC addresses are privacy restricted; diagnostics must not open su.
-                append("Router IP    : ${gw.ifEmpty { "—" }}\n")
-                append("\n— reachability —\n")
-                if (gw.isNotEmpty()) append("Router  : ${pingAvg(gw)}\n")
+                add { row("路由器地址", gw); section("连通性") }
+                if (gw.isNotEmpty()) pingAvg(gw).let { add { row("路由器", it) } }
                 val server = CredentialStore.load(this)?.controlBaseUrl
                     ?.let { runCatching { java.net.URI(it).host }.getOrNull() }.orEmpty()
-                if (server.isNotEmpty()) append("Server  : ${pingAvg(server)}  ($server)\n")
+                if (server.isNotEmpty()) pingAvg(server).let { add { row("服务器", "$it\n$server") } }
             }
         }, "link-details").start()
     }
 
     /** Mobile facts the framework answers instantly. */
     @SuppressLint("MissingPermission")
-    private fun mobileDetailsFast(): String = buildString {
+    private fun mobileDetailsFast(): List<Pair<String, String>> = buildList {
         try {
             val tm = getSystemService(TELEPHONY_SERVICE) as TelephonyManager
-            appendLine("Operator     : ${tm.networkOperatorName.ifEmpty { "—" }}")
-            appendLine("MCC/MNC      : ${tm.networkOperator.ifEmpty { "—" }}")
-            appendLine("Country      : ${tm.networkCountryIso.uppercase().ifEmpty { "—" }}")
-            appendLine("SIM operator : ${tm.simOperatorName.ifEmpty { "—" }}")
-            appendLine("SIM state    : ${simStateName(tm.simState)}")
-            appendLine("Roaming      : ${if (tm.isNetworkRoaming) "yes" else "no"}")
-            appendLine("Data network : ${networkTypeName(tm.dataNetworkType)}")
-            appendLine("Voice network: ${networkTypeName(tm.voiceNetworkType)}")
+            add("运营商" to tm.networkOperatorName.orEmpty())
+            add("MCC/MNC" to tm.networkOperator.orEmpty())
+            add("国家/地区" to tm.networkCountryIso.orEmpty().uppercase())
+            add("SIM 运营商" to tm.simOperatorName.orEmpty())
+            add("SIM 状态" to simStateName(tm.simState))
+            add("漫游" to if (tm.isNetworkRoaming) "是" else "否")
+            add("数据网络" to networkTypeName(tm.dataNetworkType))
+            add("语音网络" to networkTypeName(tm.voiceNetworkType))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                tm.signalStrength?.cellSignalStrengths?.forEachIndexed { i, c ->
-                    appendLine("Signal[$i]    : ${c.dbm} dBm, level ${c.level}/4 " +
-                        "(${c.javaClass.simpleName.removePrefix("CellSignalStrength")})")
+                tm.signalStrength?.cellSignalStrengths?.forEach { c ->
+                    add("信号" to "${c.dbm} dBm · ${c.level}/4 · ${c.javaClass.simpleName.removePrefix("CellSignalStrength")}")
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                signalDbm(tm.signalStrength)?.let { appendLine("Signal       : $it dBm") }
+                signalDbm(tm.signalStrength)?.let { add("信号" to "$it dBm") }
             }
         } catch (e: Exception) {
-            appendLine("telephony: ${e.message}")
+            add("读取失败" to e.message.orEmpty())
         }
     }
 
     /** WiFi facts the framework answers instantly. */
-    private fun wifiDetailsFast(): String = buildString {
+    private fun wifiDetailsFast(): List<Pair<String, String>> = buildList {
         try {
             val wm = applicationContext.getSystemService(WIFI_SERVICE) as android.net.wifi.WifiManager
-            appendLine("Enabled      : ${if (wm.isWifiEnabled) "yes" else "no"}")
+            add("Wi-Fi" to if (wm.isWifiEnabled) "已打开" else "已关闭")
             @Suppress("DEPRECATION")
             val info = wm.connectionInfo
             @Suppress("DEPRECATION")
             val ssidRaw = info?.ssid?.trim('"').orEmpty()
-            appendLine("SSID         : " + if (ssidRaw.isEmpty() || ssidRaw.contains("unknown", true)) "—" else ssidRaw)
+            add("名称" to if (ssidRaw.contains("unknown", true)) "" else ssidRaw)
             @Suppress("DEPRECATION")
             val bssid = info?.bssid.orEmpty()
-            appendLine("BSSID (AP)   : " + if (bssid.isEmpty() || bssid.startsWith("02:00:00")) "—" else bssid)
-            appendLine("Security     : ${wifiSecurityName(info)}")
+            add("BSSID" to if (bssid.startsWith("02:00:00")) "" else bssid)
+            add("加密" to wifiSecurityName(info))
             @Suppress("DEPRECATION")
             val freq = info?.frequency ?: 0
             @Suppress("DEPRECATION")
-            appendLine("Link speed   : ${info?.linkSpeed ?: -1} Mbps")
-            appendLine("Frequency    : $freq MHz (${if (freq > 4000) "5 GHz" else "2.4 GHz"})")
+            add("链路速率" to "${info?.linkSpeed ?: -1} Mbps")
+            add("频率" to "$freq MHz（${if (freq > 4000) "5 GHz" else "2.4 GHz"}）")
             @Suppress("DEPRECATION")
-            appendLine("RSSI         : ${info?.rssi ?: 0} dBm")
+            add("信号" to "${info?.rssi ?: 0} dBm")
             // IP and DNS come from LinkProperties: no root, no permission, and
             // it reports what the network actually resolved with.
             val cm = getSystemService(ConnectivityManager::class.java)
             val lp = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
             val ip = lp?.linkAddresses?.firstOrNull { it.address.hostAddress?.contains('.') == true }
-            appendLine("IP address   : ${ip?.address?.hostAddress ?: "—"}")
-            val dns = lp?.dnsServers?.mapNotNull { it.hostAddress }?.joinToString(", ")
-            appendLine("DNS          : ${dns?.ifEmpty { null } ?: "—"}")
+            add("本机地址" to ip?.address?.hostAddress.orEmpty())
+            add("DNS" to lp?.dnsServers?.mapNotNull { it.hostAddress }?.joinToString("\n").orEmpty())
         } catch (e: Exception) {
-            appendLine("wifi: ${e.message}")
+            add("读取失败" to e.message.orEmpty())
         }
     }
 
@@ -1343,65 +1418,65 @@ class MainActivity : AppCompatActivity() {
      * so it is called off the main thread.
      */
     @SuppressLint("MissingPermission")
-    private fun describeCells(): String {
+    private fun describeCells(): List<Pair<String, List<Pair<String, String>>>> {
+        fun nothing(why: String) = listOf("小区" to listOf("无法读取" to why))
         val granted = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
-        if (!granted) return "needs location permission (granted by the Magisk module on boot)"
+        if (!granted) return nothing("需要位置权限（Magisk 模块会在开机时授予）")
         return try {
             val tm = getSystemService(TELEPHONY_SERVICE) as TelephonyManager
             val cells = tm.allCellInfo
-            if (cells.isNullOrEmpty()) return "none reported"
-            cells.take(6).joinToString("\n") { describeCell(it) }
+            if (cells.isNullOrEmpty()) return nothing("系统没有报告小区")
+            cells.take(6).map { (if (it.isRegistered) "当前小区" else "相邻小区") to describeCell(it) }
         } catch (e: Exception) {
-            "unavailable: ${e.message}"
+            nothing(e.message.orEmpty())
         }
     }
 
     /**
-     * One cell as aligned `name : value` lines, matching the rest of the
+     * One cell as names and values, matching the rest of the
      * dialog.  Int.MAX_VALUE is the API's "unknown", not a real reading, so it
      * is shown as a dash rather than a nine-digit number.
      */
     @Suppress("DEPRECATION")
-    private fun describeCell(info: android.telephony.CellInfo): String = buildString {
-        fun row(name: String, value: String) = appendLine(name.padEnd(13) + ": " + value)
+    private fun describeCell(info: android.telephony.CellInfo): List<Pair<String, String>> = buildList {
+        fun row(name: String, value: String) { add(name to value) }
         fun num(x: Int) = if (x == Int.MAX_VALUE) "—" else x.toString()
-        fun sig(s: android.telephony.CellSignalStrength) = "${s.dbm} dBm (${s.level}/4)"
+        fun sig(s: android.telephony.CellSignalStrength) = "${s.dbm} dBm · ${s.level}/4"
 
-        val role = if (info.isRegistered) "serving cell" else "neighbour"
         // Subject-less `when` so the CellInfoNr branch can carry an SDK guard.
         // The class is API 29, and an `is` test against a class the platform
         // does not have is itself the hazard.
         when {
             info is android.telephony.CellInfoLte -> {
                 val id = info.cellIdentity
-                row("Type", "LTE ($role)")
-                row("Cell ID", num(id.ci))
+                row("类型", "LTE")
+                row("小区 ID", num(id.ci))
                 row("PCI", num(id.pci))
                 row("TAC", num(id.tac))
                 row("EARFCN", num(id.earfcn))
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     row("MCC/MNC", "${id.mccString ?: "—"}/${id.mncString ?: "—"}")
-                    id.operatorAlphaLong?.toString()?.takeIf { it.isNotBlank() }?.let { row("Carrier", it) }
+                    id.operatorAlphaLong?.toString()?.takeIf { it.isNotBlank() }?.let { row("运营商", it) }
                 } else {
                     row("MCC/MNC", "${num(id.mcc)}/${num(id.mnc)}")
                 }
-                row("Signal", sig(info.cellSignalStrength))
+                row("信号", sig(info.cellSignalStrength))
             }
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info is android.telephony.CellInfoNr -> {
                 val id = info.cellIdentity as? android.telephony.CellIdentityNr
-                row("Type", "5G NR ($role)")
+                row("类型", "5G NR")
                 row("NCI", id?.nci?.toString() ?: "—")
                 row("PCI", num(id?.pci ?: Int.MAX_VALUE))
                 row("TAC", num(id?.tac ?: Int.MAX_VALUE))
                 row("NRARFCN", num(id?.nrarfcn ?: Int.MAX_VALUE))
                 row("MCC/MNC", "${id?.mccString ?: "—"}/${id?.mncString ?: "—"}")
-                row("Signal", sig(info.cellSignalStrength))
+                row("信号", sig(info.cellSignalStrength))
             }
             info is android.telephony.CellInfoWcdma -> {
                 val id = info.cellIdentity
-                row("Type", "WCDMA ($role)")
-                row("Cell ID", num(id.cid))
+                row("类型", "WCDMA")
+                row("小区 ID", num(id.cid))
                 row("LAC", num(id.lac))
                 row("PSC", num(id.psc))
                 row("UARFCN", num(id.uarfcn))
@@ -1410,12 +1485,12 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     row("MCC/MNC", "${num(id.mcc)}/${num(id.mnc)}")
                 }
-                row("Signal", sig(info.cellSignalStrength))
+                row("信号", sig(info.cellSignalStrength))
             }
             info is android.telephony.CellInfoGsm -> {
                 val id = info.cellIdentity
-                row("Type", "GSM ($role)")
-                row("Cell ID", num(id.cid))
+                row("类型", "GSM")
+                row("小区 ID", num(id.cid))
                 row("LAC", num(id.lac))
                 row("ARFCN", num(id.arfcn))
                 row("BSIC", num(id.bsic))
@@ -1424,12 +1499,12 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     row("MCC/MNC", "${num(id.mcc)}/${num(id.mnc)}")
                 }
-                row("Signal", sig(info.cellSignalStrength))
+                row("信号", sig(info.cellSignalStrength))
             }
             else -> {
-                row("Type", "${info.javaClass.simpleName.removePrefix("CellInfo")} ($role)")
+                row("类型", info.javaClass.simpleName.removePrefix("CellInfo"))
                 // The CellInfo base class only grew getCellSignalStrength() in API 30.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) row("Signal", sig(info.cellSignalStrength))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) row("信号", sig(info.cellSignalStrength))
             }
         }
     }
@@ -1446,19 +1521,19 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return "—"
         return try {
             when (info.currentSecurityType) {
-                android.net.wifi.WifiInfo.SECURITY_TYPE_OPEN -> "open (none)"
+                android.net.wifi.WifiInfo.SECURITY_TYPE_OPEN -> "未加密"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_WEP -> "WEP"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_PSK -> "WPA/WPA2-PSK"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_EAP -> "WPA-EAP"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_SAE -> "WPA3-SAE"
-                android.net.wifi.WifiInfo.SECURITY_TYPE_OWE -> "OWE (enhanced open)"
+                android.net.wifi.WifiInfo.SECURITY_TYPE_OWE -> "OWE（增强开放）"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_WAPI_PSK -> "WAPI-PSK"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_WAPI_CERT -> "WAPI-CERT"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_EAP_WPA3_ENTERPRISE -> "WPA3-Enterprise"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_EAP_WPA3_ENTERPRISE_192_BIT -> "WPA3-Enterprise 192-bit"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_PASSPOINT_R1_R2 -> "Passpoint R1/R2"
                 android.net.wifi.WifiInfo.SECURITY_TYPE_PASSPOINT_R3 -> "Passpoint R3"
-                else -> "unknown"
+                else -> "未知"
             }
         } catch (_: Exception) {
             "—"
@@ -1472,29 +1547,29 @@ class MainActivity : AppCompatActivity() {
                 .redirectErrorStream(true).start()
             if (!process.waitFor(12, java.util.concurrent.TimeUnit.SECONDS)) {
                 process.destroyForcibly()
-                return "timed out"
+                return "超时"
             }
             process.inputStream.bufferedReader().use { it.readText() }
         } catch (_: Exception) {
-            return "unavailable"
+            return "无法测试"
         }
         val avg = Regex("= [0-9.]+/([0-9.]+)/").find(out)?.groupValues?.getOrNull(1)
         val loss = Regex("([0-9]+)% packet loss").find(out)?.groupValues?.getOrNull(1)
         return when {
-            avg != null -> "$avg ms avg" + (loss?.let { ", $it% loss" } ?: "")
-            loss == "100" -> "no reply (100% loss)"
-            else -> out.lines().firstOrNull { it.isNotBlank() } ?: "unreachable"
+            avg != null -> "平均 $avg ms" + (loss?.takeIf { it != "0" }?.let { "，丢包 $it%" } ?: "")
+            loss == "100" -> "没有回应"
+            else -> out.lines().firstOrNull { it.isNotBlank() } ?: "无法到达"
         }
     }
 
     private fun simStateName(state: Int): String = when (state) {
-        TelephonyManager.SIM_STATE_READY -> "ready"
-        TelephonyManager.SIM_STATE_ABSENT -> "absent"
-        TelephonyManager.SIM_STATE_PIN_REQUIRED -> "PIN required"
-        TelephonyManager.SIM_STATE_PUK_REQUIRED -> "PUK required"
-        TelephonyManager.SIM_STATE_NETWORK_LOCKED -> "network locked"
-        TelephonyManager.SIM_STATE_NOT_READY -> "not ready"
-        else -> "unknown($state)"
+        TelephonyManager.SIM_STATE_READY -> "就绪"
+        TelephonyManager.SIM_STATE_ABSENT -> "无卡"
+        TelephonyManager.SIM_STATE_PIN_REQUIRED -> "需要 PIN"
+        TelephonyManager.SIM_STATE_PUK_REQUIRED -> "需要 PUK"
+        TelephonyManager.SIM_STATE_NETWORK_LOCKED -> "网络锁定"
+        TelephonyManager.SIM_STATE_NOT_READY -> "未就绪"
+        else -> "未知（$state）"
     }
 
     private fun networkTypeName(type: Int): String = when (type) {
@@ -1514,7 +1589,7 @@ class MainActivity : AppCompatActivity() {
         TelephonyManager.NETWORK_TYPE_HSPAP -> "3G"
         TelephonyManager.NETWORK_TYPE_LTE -> "LTE"
         TelephonyManager.NETWORK_TYPE_NR -> "5G NR"
-        else -> "Unknown"
+        else -> "未知"
     }
 
     @SuppressLint("MissingPermission")
@@ -1522,8 +1597,8 @@ class MainActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            simSummary.text = "未获电话状态权限，暂时无法读取"
-            refreshSetupChecklist()
+            showSims("需要电话权限才能读取", alert = true)
+            refreshOverview()
             return
         }
         val subscriptions = runCatching {
@@ -1532,27 +1607,38 @@ class MainActivity : AppCompatActivity() {
                 .orEmpty()
                 .sortedBy { it.simSlotIndex }
         }.getOrElse {
-            simSummary.text = "读取失败，请检查系统权限"
+            showSims("读取失败，请检查系统权限", alert = true)
             return
         }
         if (subscriptions.isEmpty()) {
-            simSummary.text = "未检测到已启用的 SIM；插入 SIM 后可在设置中绑定"
+            showSims("没有检测到已启用的 SIM", alert = true)
             setupDetectedSimCount = 0
             setupActiveSimCount = 0
-            refreshSetupChecklist()
+            refreshOverview()
             return
         }
         val labels = subscriptions.map { info ->
             val slot = if (info.simSlotIndex >= 0) "SIM ${info.simSlotIndex + 1}" else "SIM"
             val carrier = info.carrierName?.toString()?.trim().orEmpty()
-            if (carrier.isBlank()) slot else "$slot · $carrier"
+            if (carrier.isBlank()) slot else "$slot $carrier"
         }
         setupDetectedSimCount = subscriptions.size
         val registry = runCatching { SimRegistry.snapshot(this) }.getOrNull()
         setupActiveSimCount = registry?.mappings?.count { it.identityState != SimRegistry.IdentityState.UNVERIFIED } ?: 0
-        simSummary.text = "检测到 ${subscriptions.size} 张（${labels.joinToString("，")}）· 已绑定 $setupActiveSimCount 张"
-        refreshSetupChecklist()
+        val bound = when {
+            setupActiveSimCount >= subscriptions.size -> "已绑定"
+            setupActiveSimCount == 0 -> "未绑定"
+            else -> "已绑定 $setupActiveSimCount 张"
+        }
+        showSims("${labels.joinToString("，")} · $bound", alert = setupActiveSimCount < subscriptions.size)
+        refreshOverview()
         registry?.let(::autoSyncSimsIfChanged)
+    }
+
+    /** Before pairing nothing depends on the cards yet, so nothing is marked as wrong. */
+    private fun showSims(text: String, alert: Boolean = false) {
+        val marked = alert && CredentialStore.load(this) != null
+        listOf(homeSimTile, localSimTile, simEntry).forEach { it.summary(text, marked) }
     }
 
     /**
@@ -1577,64 +1663,69 @@ class MainActivity : AppCompatActivity() {
         renderTraffic()
     }
 
-    /** Recent calls and messages, newest first. */
+    /** Recent calls and messages, newest first. Drawn again only when something in it changed. */
     private fun renderTraffic() {
         val all = try { CallLogStore.getEntries(this) } catch (_: Exception) { emptyList() }
         val entries = when (callFilter) {
-            "in" -> all.filter { it.direction == "IN" }
-            "out" -> all.filter { it.direction != "IN" }
+            "in" -> all.filter { it.type != CallLogStore.TYPE_SMS && it.direction == "IN" }
+            "out" -> all.filter { it.type != CallLogStore.TYPE_SMS && it.direction != "IN" }
+            "sms" -> all.filter { it.type == CallLogStore.TYPE_SMS }
             else -> all
         }.sortedByDescending { it.timestamp }.take(MAX_TRAFFIC_ROWS)
+        // The day is part of it: "今天" becomes "昨天" at midnight.
+        val next = Triple(callFilter, SimpleDateFormat("yyyyMMdd", Locale.US).format(Date()), entries)
+        val shown = renderedTraffic
+        if (next == shown) return
+        renderedTraffic = next
         trafficList.removeAllViews()
         if (entries.isEmpty()) {
-            trafficList.addView(GatewayUi.tile(this, GatewayUi.Position.SINGLE, "暂无通话或短信", icon = R.drawable.nav_phone))
-            return
+            trafficList.addView(GatewayUi.tile(this, GatewayUi.Position.SINGLE, when (callFilter) {
+                "in" -> "暂无来电"
+                "out" -> "暂无去电"
+                "sms" -> "暂无短信"
+                else -> "暂无通话或短信"
+            }, icon = if (callFilter == "sms") R.drawable.ic_ui_sms else R.drawable.nav_phone))
         }
-        var group = ""
-        var groupStart = 0
-        entries.forEachIndexed { index, entry ->
-            val day = dayGroup(entry.timestamp)
-            if (day != group) {
-                group = day
-                groupStart = index
-                trafficList.addView(GatewayUi.groupHeader(this, day))
-            }
-            val groupSize = entries.drop(groupStart).takeWhile { dayGroup(it.timestamp) == day }.size
-            trafficList.addView(trafficTile(entry, GatewayUi.position(index - groupStart, groupSize)))
+        entries.groupBy { dayGroup(it.timestamp) }.forEach { (day, group) ->
+            trafficList.addView(GatewayUi.groupHeader(this, day))
+            group.forEachIndexed { index, entry -> trafficList.addView(trafficTile(entry, GatewayUi.position(index, group.size))) }
+        }
+        when {
+            shown == null -> Unit
+            shown.first != callFilter -> Motion.enter(trafficList, Motion.Enter.FADE)
+            // Something has just come in on top.
+            entries.isNotEmpty() && entries.first().timestamp > (shown.third.firstOrNull()?.timestamp ?: 0L) ->
+                trafficList.getChildAt(1)?.let { Motion.rise(it, 16f) }
         }
     }
 
     private fun trafficTile(entry: CallLogEntry, position: GatewayUi.Position): View {
         val incoming = entry.direction == "IN"
         val sms = entry.type == CallLogStore.TYPE_SMS
+        val missed = !sms && incoming && entry.durationSec <= 0
+        val failed = sms && !incoming && entry.status == "failed"
         val title = entry.number.ifEmpty { if (sms) "短信 · 正文已清除" else "未知号码" }
         val summary = when {
-            sms -> entry.text.replace('\n', ' ').trim().ifEmpty { "服务器同步后已清除短信详情" }
-            entry.durationSec > 0 -> if (incoming) "呼入 · 已接通" else "呼出 · 已接通"
-            else -> if (incoming) "呼入 · 未接通" else "呼出 · 未接通"
+            sms -> (if (failed) "发送失败 · " else if (incoming) "" else "发出 · ") +
+                entry.text.replace('\n', ' ').trim().ifEmpty { "同步到服务器后已清除" }
+            entry.durationSec > 0 -> (if (incoming) "来电" else "去电") + " · " + formatElapsed(entry.durationSec)
+            else -> if (incoming) "未接来电" else "去电 · 未接通"
         }
         val icon = when {
             sms -> R.drawable.ic_ui_sms
-            incoming && entry.durationSec <= 0 -> R.drawable.ic_call_missed
+            missed -> R.drawable.ic_call_missed
             incoming -> R.drawable.ic_call_received
             else -> R.drawable.ic_call_made
         }
-        val trailing = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-            addView(GatewayUi.subtitle(this@MainActivity, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(entry.timestamp))))
-            addView(GatewayUi.subtitle(this@MainActivity, when {
-                sms -> "短信"
-                entry.durationSec > 0 -> String.format(Locale.US, "%02d:%02d", entry.durationSec / 60, entry.durationSec % 60)
-                else -> "—"
-            }, colorAttr = when {
-                sms -> MaterialR.attr.colorTertiary
-                entry.durationSec > 0 -> androidx.appcompat.R.attr.colorPrimary
-                else -> androidx.appcompat.R.attr.colorError
-            }))
+        val time = GatewayUi.subtitle(this, SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(entry.timestamp)))
+        return GatewayUi.tile(this, position, title, summary = summary, icon = icon, trailing = time,
+            onClick = if (sms) ({ showSmsDetails(entry) }) else null).apply {
+            val texts = getChildAt(1) as LinearLayout
+            (texts.getChildAt(1) as TextView).apply {
+                maxLines = 2
+                if (missed || failed) setTextColor(color(androidx.appcompat.R.attr.colorError))
+            }
         }
-        return GatewayUi.tile(this, position, title, summary = summary, icon = icon, trailing = trailing,
-            onClick = if (sms) ({ showSmsDetails(entry) }) else null)
     }
 
     private fun dayGroup(timestamp: Long): String {
@@ -1645,7 +1736,7 @@ class MainActivity : AppCompatActivity() {
         return when (day.format(date)) {
             today -> "今天"
             yesterday -> "昨天"
-            else -> SimpleDateFormat("M 月 d 日", Locale.CHINA).format(date)
+            else -> SimpleDateFormat(if (day.format(date).take(4) == today.take(4)) "M 月 d 日" else "yyyy 年 M 月 d 日", Locale.CHINA).format(date)
         }
     }
 
@@ -1672,33 +1763,40 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val error = entry.error.ifEmpty { live?.lastError.orEmpty() }
-        fun row(label: String, value: String) = label.padEnd(9) + ": " + value.ifEmpty { "—" } + "\n"
-        val stamp = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.US).format(Date(entry.timestamp))
-        val header = StringBuilder()
-            .append(row("Direction", if (outgoing) "Outgoing" else "Incoming"))
-            .append(row(if (outgoing) "To" else "From", entry.number))
-            .append(row("SMSC", entry.smsc))
-            .append(row("Date", stamp))
-            .append(row("Format", entry.encoding))
-            .append(row("Length", "${entry.text.length} chars" +
-                if (parts > 0) ", $parts part${if (parts == 1) "" else "s"}" else ""))
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(entry.timestamp))
+        val details = DetailList(this)
+        details.passage(entry.text.ifEmpty { "（正文已清除）" })
+        details.row(if (outgoing) "收件人" else "发件人", entry.number)
+        details.row("时间", stamp)
         // Delivery status is the outbound half of the story; an inbound
         // message has already arrived by definition.
         if (outgoing) {
-            header.append(row("Status", status))
-            if (error.isNotEmpty()) header.append(row("Error", error))
+            details.row("状态", smsStatusName(status))
+            if (error.isNotEmpty()) details.row("错误", error)
         }
-        val body = monospace(header.toString() + "\n" + entry.text.ifEmpty { "(no text)" }).apply { setTextIsSelectable(true) }
+        details.row("长度", "${entry.text.length} 字" + if (parts > 1) "，分 $parts 条发送" else "")
+        details.row("编码", entry.encoding)
+        details.row("短信中心", entry.smsc)
         MaterialAlertDialogBuilder(this)
-            .setTitle("短信详情")
-            .setView(ScrollView(this).apply { addView(body) })
+            .setTitle(if (outgoing) "发出的短信" else "收到的短信")
+            .setView(ScrollView(this).apply { addView(details) })
             .setPositiveButton("关闭", null)
             .setNeutralButton("复制") { _, _ ->
                 (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
-                    .setPrimaryClip(ClipData.newPlainText("SMS detail", body.text))
+                    .setPrimaryClip(ClipData.newPlainText("SMS detail", details.plainText))
                 Toast.makeText(this, "已复制", Toast.LENGTH_SHORT).show()
             }
             .show()
+    }
+
+    private fun smsStatusName(status: String): String = when (status) {
+        "" -> ""
+        "delivered" -> "已送达"
+        "sent" -> "已发出"
+        "pending" -> "正在发送"
+        "queued" -> "排队中"
+        "failed" -> "发送失败"
+        else -> "结果未知"
     }
 
     /**
@@ -1732,107 +1830,101 @@ class MainActivity : AppCompatActivity() {
 
     // ── Settings page ────────────────────────────────────
 
-    /** Rebuild the settings rows that follow live state; input fields are left alone. */
-    private fun refreshSettings(status: BackgroundStatus? = runCatching { GatewayBackgroundRuntime.snapshot(this) }.getOrNull()) {
-        renderPairedSummary()
+    /** Bring every settings row up to date in place; input fields are left alone. */
+    private fun refreshSettings(status: BackgroundStatus? = readBackgroundStatus()) {
+        renderPairing()
         renderVoiceSettings()
         renderSmsSettings()
         renderBackgroundSettings(status)
+        relayTile.summary(com.callagent.rtcmedia.RelaySettingsActivity.summary(this))
     }
 
-    private fun renderPairedSummary() {
+    private fun renderPairing() {
         val session = CredentialStore.load(this)
-        pairedSummary.removeAllViews()
+        val slot = if (session == null) settingsFormSlot else serverFormSlot
+        if (pairingForm.parent !== slot) {
+            (pairingForm.parent as? ViewGroup)?.removeView(pairingForm)
+            slot.addView(pairingForm)
+        }
+        pairedGroup.visibility = if (session == null) View.GONE else View.VISIBLE
+        settingsFormSlot.visibility = if (session == null) View.VISIBLE else View.GONE
         if (session == null) {
-            pairingForm.visibility = View.VISIBLE
+            // Losing the pairing while the form was folding away must not take it off this page.
+            Motion.place(pairingForm, true)
+            serverEntry.summary("其他节点与 TURN 中继")
             return
         }
-        pairedSummary.addView(GatewayUi.tile(this, GatewayUi.Position.FIRST, session.controlBaseUrl,
-            summary = "$PAIRED_STATUS_PREFIX ${session.gatewayId.take(8)}… · ${backgroundSyncLabel()}",
-            icon = R.drawable.ic_ui_server))
-        pairedSummary.addView(GatewayUi.tile(this, GatewayUi.Position.LAST,
-            if (pairingFormOpen) "收起重新配对" else "重新配对",
-            summary = "与另一台服务器配对会替换当前配对身份",
-            icon = R.drawable.ic_ui_link_off, onClick = {
-                pairingFormOpen = !pairingFormOpen
-                renderPairedSummary()
-            }).apply { id = R.id.btnControlRepair })
-        pairingForm.visibility = if (pairingFormOpen) View.VISIBLE else View.GONE
+        val host = runCatching { java.net.URI(session.controlBaseUrl).host }.getOrNull() ?: session.controlBaseUrl
+        val paused = !GatewayBackgroundRuntime.allowedRecovery(this)
+        serverEntry.summary(if (paused) "$host · 同步已暂停" else host, alert = paused)
+        pairedTile.title(session.controlBaseUrl)
+        pairedTile.summary("网关 ${session.gatewayId.take(8)}… · ${if (paused) "同步已暂停，请启用后台运行" else "同步已启用"}", alert = paused)
+        repairTile.title(if (pairingFormOpen) "收起重新配对" else "重新配对")
+        Motion.reveal(pairingForm, pairingFormOpen)
     }
 
     private fun renderVoiceSettings() {
-        voiceTileContainer.removeAllViews()
-        val summary = when {
-            callControlReady -> "通话控制已就绪。主手机经服务器接打电话，音频走 WebRTC。"
-            voiceRunning -> "通话控制正在连接；若长时间未就绪，请查看运行日志。"
-            else -> "通话需要 root/Magisk 与可用的通话音频路由。先运行设备诊断，确认后启动；仅收发短信可跳过。"
-        }
-        voiceTileContainer.addView(GatewayUi.tile(this, GatewayUi.Position.FIRST,
-            if (voiceRunning) "语音已启动" else "设备诊断并启动语音", summary = summary,
-            icon = R.drawable.call_ui_phone,
-            trailing = if (voiceRunning) null else GatewayUi.chevron(this),
-            onClick = if (voiceRunning) null else ({ openGatewayDiagnostics() })))
+        voiceTile.opens(!voiceRunning)
+        voiceTile.title(if (voiceRunning) "语音已启动" else "设备诊断并启动语音")
+        voiceTile.summary(when {
+            callControlReady -> "主手机可以经服务器接打电话。"
+            voiceRunning -> "正在连接通话控制。若长时间未就绪，请查看运行日志。"
+            else -> "需要 root/Magisk 和可用的通话音频。只收发短信可以跳过。"
+        })
+        voiceEntry.summary(when {
+            callControlReady -> "已就绪"
+            voiceRunning -> "正在连接"
+            else -> "未启动"
+        })
     }
 
     private fun renderSmsSettings() {
-        smsSettings.removeAllViews()
         val status = runCatching { SmsProviderRecovery.status(this) }.getOrNull()
-        val recovery = when {
-            status == null -> "暂时无法读取"
-            status.state == SmsProviderRecovery.State.NOT_PAIRED -> "请先配对中转服务器。"
-            !status.configured -> "未启用。允许读取系统收件箱后，可补回应用未运行时已存入系统的短信。"
-            status.state == SmsProviderRecovery.State.PERMISSION_REQUIRED -> "需要允许读取短信。广播收发不受此选项影响。"
-            else -> "已启用 · 补入 ${status.importedRows} 条 · 已匹配 ${status.matchedBroadcasts} 条广播"
-        }
         val configured = status?.configured == true
-        smsSettings.addView(GatewayUi.tile(this, GatewayUi.Position.FIRST, "短信补收", summary = recovery,
-            icon = R.drawable.ic_ui_sms, trailing = if (configured) null else GatewayUi.chevron(this),
-            onClick = if (configured) null else ({ offerSmsRecovery() })).apply { id = R.id.btnEnableSmsRecovery })
-        smsSettings.addView(GatewayUi.tile(this, GatewayUi.Position.MIDDLE, "立即补收并同步",
-            summary = if (configured) "补收系统收件箱中的新短信并上报服务器" else "启用短信补收后可用",
-            icon = R.drawable.ic_ui_refresh,
-            onClick = { if (configured && !recoveryBusy.get()) scanSmsRecovery() }).apply {
-            id = R.id.btnScanSmsRecovery
-            isEnabled = configured && !recoveryBusy.get()
-            alpha = if (isEnabled) 1f else 0.5f
+        recoveryTile.opens(!configured)
+        recoveryTile.title(if (configured) "短信补收已启用" else "启用短信补收")
+        recoveryTile.summary(when {
+            status == null -> "暂时无法读取"
+            status.state == SmsProviderRecovery.State.NOT_PAIRED -> "请先配对服务器"
+            !status.configured -> "需要读取短信的权限，不需要 root"
+            status.state == SmsProviderRecovery.State.PERMISSION_REQUIRED -> "需要允许读取短信。正常收发不受影响。"
+            else -> "补入 ${status.importedRows} 条 · 核对过 ${status.matchedBroadcasts} 条"
         })
-        smsSettings.addView(smsBackupTile(GatewayUi.Position.MIDDLE, R.id.btnCfgSmsBackup))
-        smsSettings.addView(GatewayUi.tile(this, GatewayUi.Position.LAST, "全量备份与恢复",
-            summary = "设置、配对、SIM 绑定和本机数据，加密导出到一个文件；可恢复到本机或新手机",
-            icon = R.drawable.ic_ui_archive, trailing = GatewayUi.chevron(this),
-            onClick = { startActivity(Intent(this, com.callagent.gateway.backup.GatewayFullBackupActivity::class.java)) }
-        ).apply { id = R.id.btnCfgFullBackup })
+        smsEntry.summary(when {
+            !configured -> "未启用"
+            status?.state == SmsProviderRecovery.State.PERMISSION_REQUIRED -> "需要短信权限"
+            else -> "已启用"
+        }, alert = configured && status?.state == SmsProviderRecovery.State.PERMISSION_REQUIRED)
+        scanTile.summary(when {
+            recoveryBusy.get() -> "正在补收…"
+            configured -> "读取系统收件箱中的新短信并上报"
+            else -> "启用短信补收后可用"
+        })
+        scanTile.view.isEnabled = configured && !recoveryBusy.get()
+        scanTile.view.alpha = if (scanTile.view.isEnabled) 1f else 0.5f
     }
 
     private fun renderBackgroundSettings(status: BackgroundStatus?) {
-        backgroundSettings.removeAllViews()
-        val switch = MaterialSwitch(this).apply {
-            id = R.id.swBackgroundEnabled
-            isChecked = status?.enabled == true
-            isSaveEnabled = false
-            isClickable = false
-            isFocusable = false
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        backgroundSwitch.isChecked = status?.enabled == true
+        val notifications = status?.notificationsEnabled == true
+        val battery = status?.batteryExempt == true
+        notificationTile.summary(if (notifications) "已允许" else "未允许，通知栏里看不到运行状态", alert = !notifications)
+        batteryTile.summary(if (battery) "已豁免" else "未豁免，熄屏后系统可能暂停同步", alert = !battery)
+        val problem = when {
+            status == null -> "暂时无法读取"
+            !status.enabled -> "后台运行已关闭"
+            !battery -> "未豁免电池优化"
+            !notifications -> "通知未允许"
+            else -> null
         }
-        backgroundSettings.addView(switchTile(GatewayUi.Position.FIRST, "后台运行",
-            "开机及系统停止后恢复 HTTPS 控制同步；语音需在诊断后手动启动", R.drawable.ic_ui_refresh, switch) {
-            setBackgroundEnabled(!switch.isChecked)
-        })
-        backgroundSettings.addView(GatewayUi.tile(this, GatewayUi.Position.MIDDLE, "通知",
-            summary = if (status?.notificationsEnabled == true) "已允许" else "未允许，后台运行状态可能无法显示在通知栏",
-            icon = R.drawable.ic_ui_notifications, trailing = GatewayUi.chevron(this),
-            onClick = { openNotificationPermission() }).apply { id = R.id.btnOpenNotificationSettings })
-        backgroundSettings.addView(GatewayUi.tile(this, GatewayUi.Position.LAST, "电池优化",
-            summary = if (status?.batteryExempt == true) "已豁免" else "未豁免，系统可能限制后台运行",
-            icon = R.drawable.ic_ui_battery, trailing = GatewayUi.chevron(this),
-            onClick = { GatewayBackgroundRuntime.openBatterySettings(this) }).apply { id = R.id.btnOpenBatterySettings })
+        backgroundEntry.summary(problem ?: "正常", alert = problem != null && CredentialStore.load(this) != null)
     }
 
     private fun setBackgroundEnabled(enabled: Boolean) {
         val changed = runCatching { GatewayBackgroundRuntime.setEnabled(this, enabled) }.getOrDefault(false)
         if (!changed) Toast.makeText(this, "后台运行设置未能保存", Toast.LENGTH_LONG).show()
         refreshBackgroundStatus()
-        if (currentTab != "config") refreshSettings()
+        refreshSettings()
     }
 
     private fun openNotificationPermission() {
@@ -1856,13 +1948,13 @@ class MainActivity : AppCompatActivity() {
         "starting" -> "正在启动"
         "paused" -> "已暂停"
         "retrying" -> "正在重试"
-        "wss connected · https polling" -> "长连接已连接 · HTTPS 轮询"
-        "wss connecting · https polling" -> "正在连接长连接 · HTTPS 轮询"
-        "https reauth pending" -> "等待 HTTPS 重新认证"
-        "https polling · wss retrying" -> "HTTPS 轮询中 · 长连接重试中"
-        "https polling · wss connecting" -> "HTTPS 轮询中 · 长连接连接中"
-        "https polling · wake auth pending" -> "HTTPS 轮询中 · 等待长连接重新认证"
-        "call control connecting · https polling" -> "通话控制连接中 · HTTPS 轮询"
+        "wss connected · https polling" -> "实时连接正常"
+        "wss connecting · https polling" -> "正在建立实时连接"
+        "https reauth pending" -> "正在重新登录"
+        "https polling · wss retrying" -> "定时同步中，实时连接重试中"
+        "https polling · wss connecting" -> "定时同步中，正在建立实时连接"
+        "https polling · wake auth pending" -> "定时同步中，实时连接等待重新登录"
+        "call control connecting · https polling" -> "定时同步中，正在连接通话控制"
         "unknown" -> "未知"
         else -> label.ifBlank { "未知" }
     }
@@ -1872,12 +1964,12 @@ class MainActivity : AppCompatActivity() {
             "Android 任务管理器停止了网关。请在设置中重新启用后台运行后恢复。"
         issue.startsWith("Pair this device with the control server", ignoreCase = true) ->
             "尚未配对控制服务器。请先在“设置”中完成设备配对。"
-        issue.startsWith("Android did not allow the foreground service to start", ignoreCase = true) ->
+        GatewayHealth.START_REFUSALS.any { issue.startsWith(it, ignoreCase = true) } ->
             "Android 暂未允许启动后台服务。请返回此应用后重试。"
         issue.startsWith("Pair this device again", ignoreCase = true) ->
             "配对会话已失效，请在设置中重新配对控制服务器。"
         issue.startsWith("Wake channel could not be opened", ignoreCase = true) ->
-            "长连接暂不可用，网关会继续通过 HTTPS 轮询。"
+            "实时连接暂不可用，网关会继续定时同步。"
         issue.startsWith("Control sync failed", ignoreCase = true) ->
             "控制服务器同步暂时失败，网关会自动重试。"
         issue.startsWith("Android could not grant a temporary voice CPU lease", ignoreCase = true) ->
@@ -1908,7 +2000,7 @@ class MainActivity : AppCompatActivity() {
             controlStatus.text = UNPAIRED_STATUS
         }
         controlDeviceName.setText(prefs.getString("control_device_name", Build.MODEL ?: "SIM 网关"))
-        renderPairedSummary()
+        refreshSettings()
     }
 
     private fun setControlBusy(busy: Boolean, pairingStatus: String? = null, simMessage: String? = null) {
@@ -2006,7 +2098,7 @@ class MainActivity : AppCompatActivity() {
                     })
                     refreshBackgroundStatus()
                     refreshSettings()
-                    openSettingsSection(simProposeTile)
+                    switchTab("sims")
                     onPaired?.invoke()
                 }
             } catch (e: Exception) {
@@ -2094,7 +2186,7 @@ class MainActivity : AppCompatActivity() {
                 val detail = (e as? ControlApiException)?.code ?: "SIM_PROPOSAL_FAILED"
                 runOnUiThread {
                     setControlBusy(false, simMessage = "SIM 同步失败：$detail")
-                    if (automatic) appendLog("SIM 自动同步失败：$detail；可在设置中点「同步 SIM 列表」重试")
+                    if (automatic) appendLog("SIM 自动同步失败：$detail；可在“设置 → SIM 卡”里重试")
                 }
             }
         }, "gateway-sim-propose").start()
@@ -2133,7 +2225,7 @@ class MainActivity : AppCompatActivity() {
                 selectedSimBindings.clear()
                 selectedSimBindings.putAll(restoredSelections)
                 renderSimProposal(proposal, snapshot.subscriptions)
-                refreshSetupChecklist()
+                refreshOverview()
             }
         } catch (_: Exception) {
             GatewayDatabase.get(this).clearSimProposal(saved.first)
@@ -2303,7 +2395,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun smsBackupTile(position: GatewayUi.Position, viewId: Int): View =
         GatewayUi.tile(this, position, "短信备份与归档",
-            summary = "导出加密备份、导入 SMS Backup & Restore 归档",
+            summary = "导出加密备份，或导入别处的短信归档",
             icon = R.drawable.ic_ui_archive, trailing = GatewayUi.chevron(this),
             onClick = { startActivity(Intent(this, com.callagent.gateway.backup.GatewaySmsBackupActivity::class.java)) }
         ).apply {
@@ -2400,6 +2492,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun scanSmsRecovery() {
         if (!recoveryBusy.compareAndSet(false, true)) return
+        renderSmsSettings()
         Thread({
             try {
                 // Bounded work per UI attempt; later service rounds resume the checkpoint.
@@ -2423,7 +2516,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), 0, dp(24), 0)
         }
-        content.addView(body("此检查只验证本机权限、音频采集能力和系统环境，不会拨打真实电话，也不代表完整通话链路已验证。检查通过后还需再次确认，才会启动语音服务。", selectable = false))
+        content.addView(body("检查这台手机的权限、录音能力和系统环境，不会拨打电话。通过后再确认一次，才会启动语音。", selectable = false))
         content.addView(results)
         val scroll = ScrollView(this).apply {
             addView(content)
@@ -2533,7 +2626,7 @@ class MainActivity : AppCompatActivity() {
             val hasCaptureOutput = granted("android.permission.CAPTURE_AUDIO_OUTPUT")
             val results = listOf(
                 CheckResult("录音权限", hasRecordAudio),
-                CheckResult("系统通话音频采集", hasCaptureOutput, if (hasCaptureOutput) "Magisk" else "needs Magisk"),
+                CheckResult("系统通话音频采集", hasCaptureOutput, if (hasCaptureOutput) "" else "需要 Magisk 模块"),
                 CheckResult("接听电话权限", granted(Manifest.permission.ANSWER_PHONE_CALLS)),
                 CheckResult("拨打电话权限", granted(Manifest.permission.CALL_PHONE)),
                 CheckResult("电话状态读取权限", granted(Manifest.permission.READ_PHONE_STATE)),
@@ -2568,14 +2661,14 @@ class MainActivity : AppCompatActivity() {
                                 if (!ok) detail = "read=$read"
                                 rec.stop()
                             } catch (e: Exception) {
-                                detail = e.message?.take(30) ?: "start failed"
+                                detail = e.message?.take(30) ?: "启动失败"
                             }
                         } else {
-                            detail = "init failed"
+                            detail = "初始化失败"
                         }
                         rec.release()
                     } else {
-                        detail = "invalid buffer"
+                        detail = "缓冲区无效"
                     }
                 } catch (e: Exception) {
                     detail = e.message?.take(30) ?: "error"
@@ -2586,16 +2679,16 @@ class MainActivity : AppCompatActivity() {
             val nsAvail = NoiseSuppressor.isAvailable()
 
             val propResults = listOf(
-                "voice.record.conc.disabled" to "Concurrent recording",
-                "voice.playback.conc.disabled" to "Concurrent playback",
-                "voice.voip.conc.disabled" to "Concurrent VoIP"
+                "voice.record.conc.disabled" to "同时录音",
+                "voice.playback.conc.disabled" to "同时播放",
+                "voice.voip.conc.disabled" to "同时网络通话"
             ).map { (prop, label) ->
                 val value = try {
                     @Suppress("PrivateApi")
                     val cls = Class.forName("android.os.SystemProperties")
                     cls.getMethod("get", String::class.java, String::class.java).invoke(null, prop, "") as String
                 } catch (_: Exception) { "" }
-                CheckResult(label, value == "false", value.ifEmpty { "not set" })
+                CheckResult(label, value == "false", value.ifEmpty { "未设置" })
             }
 
             val hasRoot = try {
@@ -2617,7 +2710,7 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 addSectionHeader("权限")
                 results.forEach { addResultRow(it.label, it.passed, it.detail) }
-                addResultRow("默认拨号器", isDefaultDialer, if (isDefaultDialer) "" else "required for InCallService")
+                addResultRow("默认拨号器", isDefaultDialer, if (isDefaultDialer) "" else "接管通话需要")
                 addSectionHeader("音频采集源（仅本机短时探测）")
                 sourceResults.forEach { addResultRow(it.label, it.passed, it.detail) }
                 addSectionHeader("音频处理")
@@ -2653,7 +2746,7 @@ class MainActivity : AppCompatActivity() {
     private fun startGateway(): Boolean {
         if (CredentialStore.load(this) == null) {
             Toast.makeText(this, "请先配对中转服务器", Toast.LENGTH_LONG).show()
-            openSettingsSection(pairingForm)
+            openPairing()
             return false
         }
         // The service checks the server's call control capability off the
@@ -2678,8 +2771,10 @@ class MainActivity : AppCompatActivity() {
     /** Append a line that already carries its own timestamp. */
     private fun appendLogRaw(line: String) {
         runOnUiThread {
+            // Follow the newest line, unless the user is reading older ones.
+            val atEnd = !svLog.canScrollVertically(1)
             tvLog.append("$line\n")
-            if (currentTab == "logs") svLog.post { svLog.fullScroll(ScrollView.FOCUS_DOWN) }
+            if (currentTab == "logs" && atEnd) svLog.post { svLog.fullScroll(ScrollView.FOCUS_DOWN) }
         }
     }
 
@@ -2788,14 +2883,6 @@ class MainActivity : AppCompatActivity() {
 
     // ── View helpers ─────────────────────────────────────
 
-    /** A tile whose summary line is updated in place, e.g. by the network timer. */
-    private fun summaryTile(position: GatewayUi.Position, title: String, icon: Int, onClick: () -> Unit): Pair<View, TextView> {
-        val tile = GatewayUi.tile(this, position, title, summary = "—", icon = icon,
-            trailing = GatewayUi.chevron(this), onClick = onClick)
-        val summary = (tile.getChildAt(1) as LinearLayout).getChildAt(1) as TextView
-        return tile to summary
-    }
-
     private fun switchTile(position: GatewayUi.Position, title: String, summary: String, icon: Int,
                            switch: MaterialSwitch, onToggle: () -> Unit): View =
         GatewayUi.tile(this, position, title, summary = summary, icon = icon, trailing = switch, onClick = onToggle).apply {
@@ -2811,9 +2898,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun title(text: String): TextView = MaterialTextView(this).apply {
         this.text = text
-        setTextAppearance(MaterialR.style.TextAppearance_Material3_DisplaySmall)
+        setTextAppearance(MaterialR.style.TextAppearance_Material3_HeadlineLarge)
         setTextColor(color(MaterialR.attr.colorOnSurface))
-        setPadding(dp(4), dp(32), dp(8), dp(12))
+        setPadding(dp(4), dp(20), dp(8), dp(12))
+        ViewCompat.setAccessibilityHeading(this, true)
     }
 
     /** Body text; [selectable] must be false inside clickable rows, where selection would swallow the tap. */
@@ -2825,12 +2913,11 @@ class MainActivity : AppCompatActivity() {
         setTextIsSelectable(selectable)
     }
 
-    private fun monospace(text: String): TextView = MaterialTextView(this).apply {
-        this.text = text
-        typeface = Typeface.MONOSPACE
-        textSize = 12f
-        setTextColor(color(MaterialR.attr.colorOnSurface))
-        setPadding(dp(24), dp(8), dp(24), dp(8))
+    /** A short explanation below a group. */
+    private fun note(text: String): TextView = body(text).apply {
+        setTextAppearance(MaterialR.style.TextAppearance_Material3_BodySmall)
+        setTextColor(color(MaterialR.attr.colorOnSurfaceVariant))
+        setPadding(dp(16), dp(8), dp(16), dp(4))
     }
 
     private fun inputField(hint: String, inputTypeValue: Int): TextInputLayout = TextInputLayout(this).apply {
@@ -2882,6 +2969,13 @@ class MainActivity : AppCompatActivity() {
         private const val UNPAIRED_STATUS = "未配对"
         private val CALL_STATES = setOf("GSM_RINGING", "GSM_DIALING", "BRIDGED", "TEARING_DOWN")
         private const val MAX_TRAFFIC_ROWS = 50
+        /** Lines of text stay readable on a wide window. */
+        private const val MAX_CONTENT_DP = 640
+        private val TABS = setOf("home", "traffic", "config")
+        /** Pages below the settings home, each with its own scroll view. */
+        private val SETTINGS_PAGES = setOf("server", "sims", "voice", "sms", "background")
+        /** Where the pairing form can stand. */
+        private val FORM_TABS = setOf("config", "server")
         private const val STATE_CURRENT_TAB = "ui.current_tab"
         private const val STATE_LOGS_RETURN_TAB = "ui.logs_return_tab"
         private const val STATE_CALL_FILTER = "ui.call_filter"
@@ -2889,6 +2983,7 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_CONTROL_DEVICE_NAME = "ui.control_device_name"
         private const val STATE_PAIRING_FORM_OPEN = "ui.pairing_form_open"
         private const val STATE_CFG_SCROLL_Y = "ui.cfg_scroll_y"
+        private const val STATE_PAGE_SCROLL_Y = "ui.page_scroll_y"
         private const val STATE_CONFIG_FOCUSED_FIELD_ID = "ui.config_focused_field_id"
         private const val STATE_CONFIG_SELECTION_START = "ui.config_selection_start"
         private const val STATE_CONFIG_SELECTION_END = "ui.config_selection_end"

@@ -13,7 +13,6 @@
     <item name="btnHomeMute" type="id" />
     <item name="btnHomeSnoop" type="id" />
     <item name="btnHomeEnd" type="id" />
-    <item name="btnHomeSmsBackup" type="id" />
     <item name="tvNetMobile" type="id" />
     <item name="tvNetWifi" type="id" />
     <item name="tvSimSummary" type="id" />
@@ -23,6 +22,7 @@
     <item name="btnFilterAll" type="id" />
     <item name="btnFilterIncoming" type="id" />
     <item name="btnFilterOutgoing" type="id" />
+    <item name="btnFilterSms" type="id" />
     <item name="btnCfgClearRecents" type="id" />
     <item name="etControlUrl" type="id" />
     <item name="etControlDeviceName" type="id" />
@@ -46,9 +46,21 @@
     <item name="btnOpenBatterySettings" type="id" />
     <item name="btnCfgLogs" type="id" />
     <item name="settingsTurnRelay" type="id" />
+    <item name="settingsServer" type="id" />
+    <item name="settingsSims" type="id" />
+    <item name="settingsVoice" type="id" />
+    <item name="settingsSms" type="id" />
+    <item name="settingsBackground" type="id" />
+    <item name="pageServer" type="id" />
+    <item name="pageSims" type="id" />
+    <item name="pageVoice" type="id" />
+    <item name="pageSms" type="id" />
+    <item name="pageBackground" type="id" />
+    <item name="btnPageBack" type="id" />
     <item name="btnLogsBack" type="id" />
     <item name="btnLogsCopy" type="id" />
     <item name="btnLogsClear" type="id" />
     <item name="svLog" type="id" />
     <item name="tvLog" type="id" />
+    <item name="motion_revealed" type="id" />
 </resources>

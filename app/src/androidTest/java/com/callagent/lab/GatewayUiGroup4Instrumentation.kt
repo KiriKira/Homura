@@ -104,7 +104,7 @@ class GatewayUiGroup4Instrumentation : Instrumentation() {
                 val tabLogs = first.findViewById<View>(R.id.tabLogs)
                 initialTabId = nav.selectedItemId
                 initialLogs = tabLogs.visibility == View.VISIBLE
-                initialFilterId = listOf(R.id.btnFilterAll, R.id.btnFilterIncoming, R.id.btnFilterOutgoing)
+                initialFilterId = listOf(R.id.btnFilterAll, R.id.btnFilterIncoming, R.id.btnFilterOutgoing, R.id.btnFilterSms)
                     .firstOrNull { first.findViewById<Chip>(it).isChecked } ?: R.id.btnFilterAll
                 initialConfigScroll = first.findViewById<ScrollView>(R.id.tabConfig).scrollY
                 initialUrl = first.findViewById<EditText>(R.id.etControlUrl).text.toString()
@@ -297,6 +297,23 @@ class GatewayUiGroup4Instrumentation : Instrumentation() {
                         }
                     }
                 }
+                for ((entry, pageId) in listOf(R.id.settingsServer to R.id.pageServer, R.id.settingsSims to R.id.pageSims,
+                    R.id.settingsVoice to R.id.pageVoice, R.id.settingsSms to R.id.pageSms,
+                    R.id.settingsBackground to R.id.pageBackground)) {
+                    val activity = currentActivity() ?: error("MainActivity not resumed")
+                    ui { activity.findViewById<BottomNavigationView>(R.id.bottomNavigation).selectedItemId = R.id.navTraffic }
+                    ui { activity.findViewById<BottomNavigationView>(R.id.bottomNavigation).selectedItemId = R.id.navSettings }
+                    ui { activity.findViewById<View>(entry).performClick() }
+                    awaitLayout()
+                    val page = activity.findViewById<ViewGroup>(pageId)
+                    check(ui { page.isShown }) { "settings page ${activity.resources.getResourceEntryName(pageId)} did not open" }
+                    collectTargets(activity, page, failures)
+                    // Under its bar, the page is one scroll view.
+                    val scroll = page.getChildAt(1) as ScrollView
+                    ui { scroll.fullScroll(View.FOCUS_DOWN) }
+                    SystemClock.sleep(ENTRANCE_MS)
+                    collectTargets(activity, page, failures)
+                }
                 check(failures.length() == 0) {
                     "visible clickable views below 48dp or without a provable target: $failures"
                 }
@@ -324,7 +341,7 @@ class GatewayUiGroup4Instrumentation : Instrumentation() {
                             nav.selectedItemId = initialTabId
                         }
                         activity.findViewById<ScrollView>(R.id.tabConfig).scrollTo(0, initialConfigScroll)
-                        val filters = listOf(R.id.btnFilterAll, R.id.btnFilterIncoming, R.id.btnFilterOutgoing)
+                        val filters = listOf(R.id.btnFilterAll, R.id.btnFilterIncoming, R.id.btnFilterOutgoing, R.id.btnFilterSms)
                         if (initialFilterId in filters) activity.findViewById<Chip>(initialFilterId).performClick()
                         activity.currentFocus?.clearFocus()
                         (activity.getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as InputMethodManager)
@@ -402,10 +419,11 @@ class GatewayUiGroup4Instrumentation : Instrumentation() {
         for ((name, id) in listOf(
             "records-all" to R.id.btnFilterAll,
             "records-incoming" to R.id.btnFilterIncoming,
-            "records-outgoing" to R.id.btnFilterOutgoing
+            "records-outgoing" to R.id.btnFilterOutgoing,
+            "records-messages" to R.id.btnFilterSms
         )) {
             ui { activity.findViewById<Chip>(id).performClick() }
-            SystemClock.sleep(180)
+            SystemClock.sleep(ENTRANCE_MS)
             capture(name)
             activity = currentActivity() ?: activity
         }
@@ -416,7 +434,6 @@ class GatewayUiGroup4Instrumentation : Instrumentation() {
         activity = currentActivity() ?: activity
         ui { activity.findViewById<View>(R.id.btnCfgLogs).performClick() }
         awaitLayout()
-        SystemClock.sleep(200)
         capture("logs")
     }
 
@@ -491,7 +508,7 @@ class GatewayUiGroup4Instrumentation : Instrumentation() {
         await {
             currentActivity()?.window?.decorView?.let { it.isLaidOut && it.width > 0 && it.height > 0 } == true
         }
-        SystemClock.sleep(120)
+        SystemClock.sleep(ENTRANCE_MS)
     }
 
     private fun await(timeoutMs: Long = 15000, condition: () -> Boolean) {
@@ -535,5 +552,10 @@ class GatewayUiGroup4Instrumentation : Instrumentation() {
         UiModeManager.MODE_NIGHT_NO -> "no"
         UiModeManager.MODE_NIGHT_CUSTOM -> "custom"
         else -> "auto"
+    }
+
+    private companion object {
+        /** A page takes 320 ms to arrive; a picture or a measurement waits for its end. */
+        const val ENTRANCE_MS = 450L
     }
 }

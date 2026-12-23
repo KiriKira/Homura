@@ -57,4 +57,19 @@ class GatewaySetupChecklistTest {
         val full = GatewaySetupChecklist.build(ready.copy(voiceRunning = true, callControlReady = true))
         assertEquals("网关已就绪 · 短信与通话", full.headline)
     }
+
+    @Test
+    fun statusPageListsOnlyWhatCanBeDoneNow() {
+        // Pairing and turning the background on are the status card's own button.
+        val fresh = GatewaySetupChecklist.build(ready.copy(paired = false, activeSimCount = 0,
+            backgroundEnabled = false, backgroundRunning = false))
+        assertEquals(emptyList<StepId>(), fresh.todo.map { it.id })
+        assertEquals(3, fresh.left)
+        val stopped = GatewaySetupChecklist.build(ready.copy(backgroundEnabled = false, activeSimCount = 0))
+        assertEquals(listOf(StepId.SIMS, StepId.VOICE), stopped.todo.map { it.id })
+        assertEquals(listOf(StepId.VOICE), GatewaySetupChecklist.build(ready).todo.map { it.id })
+        assertEquals(0, GatewaySetupChecklist.build(ready.copy(batteryExempt = false)).left)
+        assertEquals(emptyList<StepId>(),
+            GatewaySetupChecklist.build(ready.copy(voiceRunning = true, callControlReady = true)).todo.map { it.id })
+    }
 }

@@ -50,7 +50,9 @@ abstract class FullBackupActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val pad = dp(20)
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+        // Lines of text and buttons stay readable on an unfolded screen.
+        val side = maxOf(pad, dp((resources.configuration.screenWidthDp - 600) / 2))
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(side, pad, side, pad) }
         column.addView(TextView(this).apply {
             text = "全量备份包含${appName}的全部设置、所有节点的配对凭据和本机数据（短信、通话记录等），" +
                 "整个文件用你设置的密码加密，请妥善保管文件和密码，忘记密码将无法恢复。\n\n" +

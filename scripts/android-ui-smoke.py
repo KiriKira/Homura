@@ -858,19 +858,19 @@ class Smoke:
                     f"live hole cutout rectangles={rects}; visible button rectangles checked={len(clickable)}; intersections={collisions}")
 
     def backup_entry_id(self) -> str:
-        return "sms_backup_archive_entry" if self.args.scenario == "host" else "btnHomeSmsBackup"
+        return "sms_backup_archive_entry" if self.args.scenario == "host" else "btnCfgSmsBackup"
 
     def open_backup_entry(self) -> None:
         entry_id = self.backup_entry_id()
         try:
             root = self.capture("main_backup_entry_preflight")
-            gateway_home = self.find_node(root, "navHome") if self.args.scenario == "gateway" else None
-            if gateway_home is not None and self.find_node(root, entry_id) is None:
-                self.tap_id(root, "navHome")
-                # The status page is long; the entry may sit below the fold,
+            gateway_settings = self.find_node(root, "navSettings") if self.args.scenario == "gateway" else None
+            if gateway_settings is not None and self.find_node(root, entry_id) is None:
+                self.tap_id(root, "navSettings")
+                # The settings page is long; the entry may sit below the fold,
                 # where UIAutomator does not report it until scrolled to.
-                root = self.wait_for_app_tree(lambda tree: self.find_node(tree, "tabHome") is not None,
-                                              "gateway_home_sms_backup")
+                root = self.wait_for_app_tree(lambda tree: self.find_node(tree, "tabConfig") is not None,
+                                              "gateway_settings_sms_backup")
             root = self.ensure_node_visible(root, entry_id)
             root = self.capture(f"main-backup-entry-{self.args.scenario}")
             entry = self.find_node(root, entry_id)
@@ -1548,7 +1548,7 @@ class Smoke:
         screenshot_errors: list[str] = []
         for image in result.get("screenshots", []):
             name = image.get("name", "")
-            if not re.fullmatch(r"settings-(top|middle|bottom|part-\d{2})|records-(all|incoming|outgoing)|logs", name):
+            if not re.fullmatch(r"settings-(top|middle|bottom|part-\d{2})|records-(all|incoming|outgoing|messages)|logs", name):
                 continue
             pulled = self.command(["exec-out", "run-as", self.package, "cat", f"files/ui-group4/{name}.png"],
                                   binary=True, timeout=ADB_TIMEOUT_SECONDS,
@@ -1559,7 +1559,7 @@ class Smoke:
                 (evidence / f"{name}.png").write_bytes(pulled.stdout)
 
         expected_images = {"settings-top", "settings-middle", "settings-bottom", "records-all",
-                           "records-incoming", "records-outgoing", "logs"}
+                           "records-incoming", "records-outgoing", "records-messages", "logs"}
         saved_images = {image.get("name") for image in result.get("screenshots", [])}
         missing_images = sorted(expected_images - saved_images)
         report_status = result.get("status")

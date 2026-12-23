@@ -48,7 +48,21 @@ object GatewayUi {
         val small = dp(context, 6).toFloat()
         val top = if (position == Position.SINGLE || position == Position.FIRST) large else small
         val bottom = if (position == Position.SINGLE || position == Position.LAST) large else small
-        val radii = floatArrayOf(top, top, top, top, bottom, bottom, bottom, bottom)
+        return tileBackground(context, floatArrayOf(top, top, top, top, bottom, bottom, bottom, bottom), fillAttr)
+    }
+
+    /** The same for a tile that shares a row: [start] and [end] say which side of the group it closes. */
+    fun rowTileBackground(context: Context, start: Boolean, end: Boolean, first: Boolean, last: Boolean): Drawable {
+        val large = dp(context, 24).toFloat()
+        val small = dp(context, 6).toFloat()
+        fun corner(round: Boolean) = if (round) large else small
+        val (topStart, topEnd) = corner(start && first) to corner(end && first)
+        val (bottomEnd, bottomStart) = corner(end && last) to corner(start && last)
+        return tileBackground(context, floatArrayOf(topStart, topStart, topEnd, topEnd, bottomEnd, bottomEnd,
+            bottomStart, bottomStart), MaterialR.attr.colorSurfaceContainer)
+    }
+
+    private fun tileBackground(context: Context, radii: FloatArray, fillAttr: Int): Drawable {
         val shape = GradientDrawable().apply {
             cornerRadii = radii
             setColor(color(context, fillAttr))
@@ -183,6 +197,40 @@ object GatewayUi {
         if (!summary.isNullOrBlank()) texts.addView(subtitle(context, summary, lines = 4).apply { setPadding(0, dp(context, 2), 0, 0) })
         addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         trailing?.let { addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(context, 12) }) }
+    }
+
+    /** The title and the summary of a [tile] whose texts change while it stays on screen. */
+    class LiveTile(
+        context: Context,
+        position: Position,
+        title: CharSequence,
+        icon: Int? = null,
+        private val trailing: View? = null,
+        onClick: (() -> Unit)? = null,
+    ) {
+        val view: LinearLayout = tile(context, position, title, summary = "—", icon = icon, trailing = trailing, onClick = onClick)
+        private val texts = view.getChildAt(if (icon == null) 0 else 1) as LinearLayout
+        private val titleView = texts.getChildAt(0) as TextView
+        val summaryView = texts.getChildAt(1) as TextView
+
+        /** Whether a tap does anything now; the arrow says so. */
+        fun opens(on: Boolean) {
+            view.isClickable = on
+            view.isFocusable = on
+            trailing?.visibility = if (on) View.VISIBLE else View.GONE
+        }
+
+        fun title(text: CharSequence) {
+            if (titleView.text.toString() != text.toString()) titleView.text = text
+        }
+
+        /** [alert] marks something the user should look at. */
+        fun summary(text: CharSequence?, alert: Boolean = false) {
+            summaryView.visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+            if (summaryView.text.toString() != (text?.toString() ?: "")) summaryView.text = (text ?: "")
+            summaryView.setTextColor(color(view.context,
+                if (alert) androidx.appcompat.R.attr.colorError else MaterialR.attr.colorOnSurfaceVariant))
+        }
     }
 
     fun chevron(context: Context): ImageView = ImageView(context).apply {

@@ -54,7 +54,18 @@ object GatewaySetupChecklist {
         val actionLabel: String?
     )
 
-    data class Summary(val steps: List<Step>, val headline: String, val requiredComplete: Boolean)
+    data class Summary(val steps: List<Step>, val headline: String, val requiredComplete: Boolean) {
+        /** Steps that must be taken before SMS works. */
+        val left: Int get() = steps.count { it.id != StepId.VOICE && (it.status == Status.NEXT || it.status == Status.BLOCKED) }
+
+        /**
+         * What the status page lists: steps the user can take now. Pairing and
+         * turning the background on are the large card's own button.
+         */
+        val todo: List<Step> get() = steps.filter {
+            it.action != Action.NONE && it.action != Action.OPEN_PAIRING && it.action != Action.ENABLE_BACKGROUND
+        }
+    }
 
     fun build(input: Input): Summary {
         val pair = if (input.paired) {
