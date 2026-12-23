@@ -30,6 +30,56 @@ class GatewayHealthTest {
         assertEquals("通常几秒内就会连上。", starting.detail)
     }
 
+    /** The words are those the service, the boot receiver and the settings record. */
+    @Test
+    fun aServiceAndroidRefusedToStartIsNotSaidToBeStarting() {
+        listOf("Android did not allow the foreground service to start; open the app and retry",
+            "Android did not allow the background service to start; open the app and retry",
+            "Android refused the foreground service start; open the app and retry").forEach { issue ->
+            val state = GatewayHealth.of(sms.copy(backgroundRunning = false, trouble = GatewayHealth.troubleOf(false, issue)))
+            assertEquals(Tone.ATTENTION, state.tone)
+            assertEquals("后台服务未能启动", state.headline)
+            assertEquals(Action.ENABLE_BACKGROUND, state.action)
+            assertEquals("once it runs, that is over", GatewayHealth.Trouble.NONE, GatewayHealth.troubleOf(true, issue))
+        }
+    }
+
+    @Test
+    fun anUnreachableServerIsNotSaidToBeOnline() {
+        val trouble = GatewayHealth.troubleOf(true, "Control sync failed (NETWORK_ERROR); retrying in 30s")
+        listOf(sms, sms.copy(voiceRunning = true), sms.copy(voiceRunning = true, callControlReady = true), sms.copy(stepsLeft = 1)).forEach {
+            val state = GatewayHealth.of(it.copy(trouble = trouble, connection = "正在重试 · 14:02 同步过"))
+            assertEquals(Tone.ATTENTION, state.tone)
+            assertEquals("无法连接服务器", state.headline)
+            assertEquals(Action.RECONNECT, state.action)
+            assertEquals("短信暂时送不到主手机，会自动重试。\n正在重试 · 14:02 同步过", state.detail)
+        }
+    }
+
+    @Test
+    fun whatDoesNotStopMessagesIsNoTrouble() {
+        listOf(null, "", "Wake channel could not be opened; HTTPS polling will continue",
+            "Wake channel disconnected; HTTPS polling remains active",
+            "Control sync failed; primary retry in 30s while a secondary node is healthy").forEach {
+            assertEquals(it, GatewayHealth.Trouble.NONE, GatewayHealth.troubleOf(true, it))
+        }
+    }
+
+    @Test
+    fun aPairingTheServerEndedAsksForANewOne() {
+        val trouble = GatewayHealth.troubleOf(false, "Pair this device again to resume background sync")
+        val state = GatewayHealth.of(sms.copy(backgroundRunning = false, trouble = trouble))
+        assertEquals("需要重新配对", state.headline)
+        assertEquals(Action.PAIR, state.action)
+    }
+
+    @Test
+    fun aTapLeadsToWhatTheCardSpeaksOf() {
+        assertEquals(GatewayHealth.Page.LOGS, GatewayHealth.of(sms.copy(readable = false)).opens)
+        assertEquals(GatewayHealth.Page.SIMS, GatewayHealth.of(sms.copy(stepsLeft = 1)).opens)
+        assertEquals(GatewayHealth.Page.BACKGROUND, GatewayHealth.of(sms).opens)
+    }
+
     @Test
     fun stepsLeftAreCounted() {
         assertEquals("还差一步", GatewayHealth.of(sms.copy(stepsLeft = 1)).headline)

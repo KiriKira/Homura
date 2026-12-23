@@ -166,9 +166,17 @@ abstract class SmsBackupActivity : AppCompatActivity() {
         }
         val form = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(28))
+            setPadding(dp(20), 0, dp(20), dp(28))
         }
-        formScroll.addView(form, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        // The back arrow stands nearer the edge than the text, so its row has a margin of its own.
+        val titleBar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(20), dp(20), 0)
+        }
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(titleBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        page.addView(form, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        formScroll.addView(page, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         paneHost.addView(formScroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         setContentView(paneHost)
 
@@ -181,7 +189,6 @@ abstract class SmsBackupActivity : AppCompatActivity() {
         }
         paneHost.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updatePaneLayout() }
 
-        val titleBar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         titleBar.addView(MaterialButton(this, null, androidx.appcompat.R.attr.borderlessButtonStyle).apply {
             setIconResource(androidx.appcompat.R.drawable.abc_ic_ab_back_material)
             iconTint = android.content.res.ColorStateList.valueOf(resolveColor(com.google.android.material.R.attr.colorOnSurface))
@@ -195,8 +202,7 @@ abstract class SmsBackupActivity : AppCompatActivity() {
             minimumWidth = 0
             setPadding(0, 0, 0, 0)
             setOnClickListener { onBackPressedDispatcher.onBackPressed() }
-        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = -dp(12); marginEnd = dp(4) })
-        form.addView(titleBar)
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(8) })
         addText(titleBar, "短信备份与归档", 24)
         addText(
             form,

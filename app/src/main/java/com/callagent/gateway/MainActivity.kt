@@ -380,7 +380,13 @@ class MainActivity : AppCompatActivity() {
     private fun buildHomePage(): LinearLayout {
         val content = verticalRoot()
         content.addView(title("Homura"))
-        statusCard = StatusCard(this, ::handleHealthAction) { switchTab("background") }.apply { id = R.id.tvHomeStatusPill }
+        statusCard = StatusCard(this, ::handleHealthAction) { page ->
+            switchTab(when (page) {
+                GatewayHealth.Page.SIMS -> "sims"
+                GatewayHealth.Page.LOGS -> "logs"
+                GatewayHealth.Page.BACKGROUND -> "background"
+            })
+        }.apply { id = R.id.tvHomeStatusPill }
         content.addView(statusCard, fullWidthParams(bottom = 8))
         content.addView(buildCallCard())
 
@@ -631,7 +637,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildVoicePage(content: LinearLayout) {
-        voiceTile = GatewayUi.LiveTile(this, GatewayUi.Position.FIRST, "", R.drawable.call_ui_phone) {
+        voiceTile = GatewayUi.LiveTile(this, GatewayUi.Position.FIRST, "", R.drawable.call_ui_phone,
+            trailing = GatewayUi.chevron(this)) {
             if (!voiceRunning) openGatewayDiagnostics()
         }
         content.addView(voiceTile.view)
@@ -640,14 +647,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildSmsPage(content: LinearLayout) {
-        recoveryTile = GatewayUi.LiveTile(this, GatewayUi.Position.FIRST, "短信补收", R.drawable.ic_ui_sms) {
+        recoveryTile = GatewayUi.LiveTile(this, GatewayUi.Position.FIRST, "短信补收", R.drawable.ic_ui_sms,
+            trailing = GatewayUi.chevron(this)) {
             if (runCatching { SmsProviderRecovery.status(this).configured }.getOrDefault(false)) return@LiveTile
             offerSmsRecovery()
         }
         recoveryTile.view.id = R.id.btnEnableSmsRecovery
         content.addView(recoveryTile.view)
         scanTile = GatewayUi.LiveTile(this, GatewayUi.Position.LAST, "立即补收并同步", R.drawable.ic_ui_refresh) {
-            if (!recoveryBusy.get()) scanSmsRecovery()
+            if (!recoveryBusy.get() && runCatching { SmsProviderRecovery.status(this).configured }.getOrDefault(false)) scanSmsRecovery()
         }
         scanTile.view.id = R.id.btnScanSmsRecovery
         content.addView(scanTile.view)
@@ -861,7 +869,10 @@ class MainActivity : AppCompatActivity() {
     private fun openPairing() {
         pairingFormOpen = true
         renderPairing()
-        switchTab(if (CredentialStore.load(this) == null) "config" else "server")
+        val unpaired = CredentialStore.load(this) == null
+        switchTab(if (unpaired) "config" else "server")
+        // The form is the first thing on that page, which may have been left further down.
+        if (unpaired) tabConfig.scrollTo(0, 0)
     }
 
     private fun goBack() = switchTab(returnTab)
@@ -1095,6 +1106,7 @@ class MainActivity : AppCompatActivity() {
         val connection = status?.let {
             listOfNotNull(localizedBackgroundConnection(it.connectionLabel), it.lastSyncAt?.let(::syncedAt)).joinToString(" · ")
         }.orEmpty()
+        val trouble = GatewayHealth.troubleOf(status?.running == true, status?.issue)
         statusCard.show(GatewayHealth.of(GatewayHealth.Input(
             paired = paired,
             readable = status != null,
@@ -1103,10 +1115,11 @@ class MainActivity : AppCompatActivity() {
             voiceRunning = voiceRunning,
             callControlReady = callControlReady,
             stepsLeft = checklist.left,
-            connection = connection
+            connection = connection,
+            trouble = trouble
         )))
-        // While unpaired the card itself says so; a second notice would repeat it.
-        val issue = status?.issue?.takeIf { paired && it.isNotBlank() }?.let(::localizedBackgroundIssue)
+        // While unpaired, or in trouble, the card itself says so; a second notice would repeat it.
+        val issue = status?.issue?.takeIf { paired && trouble == GatewayHealth.Trouble.NONE && it.isNotBlank() }?.let(::localizedBackgroundIssue)
         setupCard.render(checklist.todo, listOfNotNull(issue, permissionNotice))
     }
 
@@ -1723,7 +1736,7 @@ class MainActivity : AppCompatActivity() {
         return when (day.format(date)) {
             today -> "今天"
             yesterday -> "昨天"
-            else -> SimpleDateFormat("M 月 d 日", Locale.CHINA).format(date)
+            else -> SimpleDateFormat(if (day.format(date).take(4) == today.take(4)) "M 月 d 日" else "yyyy 年 M 月 d 日", Locale.CHINA).format(date)
         }
     }
 
@@ -1836,7 +1849,8 @@ class MainActivity : AppCompatActivity() {
         pairedGroup.visibility = if (session == null) View.GONE else View.VISIBLE
         settingsFormSlot.visibility = if (session == null) View.VISIBLE else View.GONE
         if (session == null) {
-            pairingForm.visibility = View.VISIBLE
+            // Losing the pairing while the form was folding away must not take it off this page.
+            Motion.place(pairingForm, true)
             serverEntry.summary("其他节点与 TURN 中继")
             return
         }
@@ -1850,6 +1864,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderVoiceSettings() {
+        voiceTile.opens(!voiceRunning)
         voiceTile.title(if (voiceRunning) "语音已启动" else "设备诊断并启动语音")
         voiceTile.summary(when {
             callControlReady -> "主手机可以经服务器接打电话。"
@@ -1866,6 +1881,7 @@ class MainActivity : AppCompatActivity() {
     private fun renderSmsSettings() {
         val status = runCatching { SmsProviderRecovery.status(this) }.getOrNull()
         val configured = status?.configured == true
+        recoveryTile.opens(!configured)
         recoveryTile.title(if (configured) "短信补收已启用" else "启用短信补收")
         recoveryTile.summary(when {
             status == null -> "暂时无法读取"
@@ -1948,7 +1964,7 @@ class MainActivity : AppCompatActivity() {
             "Android 任务管理器停止了网关。请在设置中重新启用后台运行后恢复。"
         issue.startsWith("Pair this device with the control server", ignoreCase = true) ->
             "尚未配对控制服务器。请先在“设置”中完成设备配对。"
-        issue.startsWith("Android did not allow the foreground service to start", ignoreCase = true) ->
+        GatewayHealth.START_REFUSALS.any { issue.startsWith(it, ignoreCase = true) } ->
             "Android 暂未允许启动后台服务。请返回此应用后重试。"
         issue.startsWith("Pair this device again", ignoreCase = true) ->
             "配对会话已失效，请在设置中重新配对控制服务器。"

@@ -205,13 +205,20 @@ object GatewayUi {
         position: Position,
         title: CharSequence,
         icon: Int? = null,
-        trailing: View? = null,
+        private val trailing: View? = null,
         onClick: (() -> Unit)? = null,
     ) {
         val view: LinearLayout = tile(context, position, title, summary = "—", icon = icon, trailing = trailing, onClick = onClick)
         private val texts = view.getChildAt(if (icon == null) 0 else 1) as LinearLayout
         private val titleView = texts.getChildAt(0) as TextView
         val summaryView = texts.getChildAt(1) as TextView
+
+        /** Whether a tap does anything now; the arrow says so. */
+        fun opens(on: Boolean) {
+            view.isClickable = on
+            view.isFocusable = on
+            trailing?.visibility = if (on) View.VISIBLE else View.GONE
+        }
 
         fun title(text: CharSequence) {
             if (titleView.text.toString() != text.toString()) titleView.text = text

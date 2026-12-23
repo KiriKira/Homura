@@ -27,7 +27,7 @@ import com.google.android.material.R as MaterialR
  * state changes the colors and the words, and a slow beat behind the picture
  * means that something is still on its way.
  */
-class StatusCard(context: Context, private val onAction: (GatewayHealth.Action) -> Unit, onOpen: () -> Unit) : LinearLayout(context) {
+class StatusCard(context: Context, private val onAction: (GatewayHealth.Action) -> Unit, onOpen: (GatewayHealth.Page) -> Unit) : LinearLayout(context) {
     private val fill = GradientDrawable().apply { cornerRadius = GatewayUi.dp(context, 28).toFloat() }
     private val halo = View(context).apply { background = oval(); alpha = 0f }
     private val icon = ImageView(context).apply {
@@ -51,7 +51,10 @@ class StatusCard(context: Context, private val onAction: (GatewayHealth.Action) 
     }
     private var shown: GatewayHealth.State? = null
     private var fillColor = 0
+    private var colors: ValueAnimator? = null
     private var beat: ObjectAnimator? = null
+    /** False on another tab and with the screen off, where this phone spends its days: nothing beats then. */
+    private var onScreen = false
 
     init {
         orientation = VERTICAL
@@ -62,8 +65,7 @@ class StatusCard(context: Context, private val onAction: (GatewayHealth.Action) 
         isClickable = true
         isFocusable = true
         setOnClickListener {
-            val action = shown?.action ?: GatewayHealth.Action.NONE
-            if (action == GatewayHealth.Action.NONE) onOpen() else onAction(action)
+            shown?.let { if (it.action == GatewayHealth.Action.NONE) onOpen(it.opens) else onAction(it.action) }
         }
         val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
         val picture = FrameLayout(context).apply {
@@ -113,13 +115,15 @@ class StatusCard(context: Context, private val onAction: (GatewayHealth.Action) 
         }
         val target = GatewayUi.color(context, container)
         val ink = GatewayUi.color(context, onContainer)
-        if (animate && Motion.enabled) {
-            ValueAnimator.ofObject(ArgbEvaluator(), fillColor, target).setDuration(320L).apply {
-                addUpdateListener { fill.setColor(it.animatedValue as Int) }
+        colors?.cancel()
+        colors = null
+        if (animate && Motion.enabled && onScreen) {
+            // From the color it has now, which may be half way to the last one.
+            colors = ValueAnimator.ofObject(ArgbEvaluator(), fillColor, target).setDuration(320L).apply {
+                addUpdateListener { fill(it.animatedValue as Int) }
                 start()
             }
-        } else fill.setColor(target)
-        fillColor = target
+        } else fill(target)
         headline.setTextColor(ink)
         detail.setTextColor(ink)
         icon.setImageResource(picture)
@@ -130,8 +134,13 @@ class StatusCard(context: Context, private val onAction: (GatewayHealth.Action) 
         button.setTextColor(target)
     }
 
+    private fun fill(color: Int) {
+        fillColor = color
+        fill.setColor(color)
+    }
+
     private fun pulse(on: Boolean) {
-        if (!on || !Motion.enabled) {
+        if (!on || !Motion.enabled || !onScreen) {
             beat?.cancel()
             beat = null
             halo.alpha = 0f
@@ -149,14 +158,20 @@ class StatusCard(context: Context, private val onAction: (GatewayHealth.Action) 
         }
     }
 
-    override fun onDetachedFromWindow() {
-        super.onDetachedFromWindow()
-        beat?.cancel()
-        beat = null
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        setOnScreen(isVisible)
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
+    override fun onDetachedFromWindow() {
+        setOnScreen(false)
+        super.onDetachedFromWindow()
+    }
+
+    private fun setOnScreen(on: Boolean) {
+        if (on == onScreen) return
+        onScreen = on
+        if (!on) colors?.end()
         pulse(shown?.tone == Tone.WORKING)
     }
 

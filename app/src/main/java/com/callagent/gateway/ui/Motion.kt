@@ -62,25 +62,33 @@ object Motion {
 
     /** Shows or hides [view] with a short fade and rise; safe to repeat. */
     fun reveal(view: View, visible: Boolean, rise: Float = 12f) {
+        // Said again while it is still on its way, too.
+        if (view.getTag(REVEAL_TAG) == visible) return
         val target = if (visible) View.VISIBLE else View.GONE
-        if (view.getTag(REVEAL_TAG) == visible && (visible || view.visibility == View.GONE)) return
-        view.setTag(REVEAL_TAG, visible)
-        if (!enabled || !view.isLaidOut && !visible) {
-            settle(view)
-            view.translationY = 0f
-            view.visibility = target
+        if (!enabled || !view.isAttachedToWindow || !visible && !view.isLaidOut || view.visibility == target) {
+            place(view, visible)
             return
         }
+        view.setTag(REVEAL_TAG, visible)
         val shift = rise * view.resources.displayMetrics.density
         view.animate().cancel()
         if (visible) {
-            if (view.visibility != View.VISIBLE) { view.alpha = 0f; view.translationY = shift }
+            view.alpha = 0f
+            view.translationY = shift
             view.visibility = View.VISIBLE
             view.animate().alpha(1f).translationY(0f).setStartDelay(0L).setDuration(240L).setInterpolator(ARRIVE).withEndAction(null).start()
         } else {
             view.animate().alpha(0f).translationY(shift).setStartDelay(0L).setDuration(140L).setInterpolator(LEAVE)
-                .withEndAction { view.visibility = View.GONE; view.alpha = 1f; view.translationY = 0f }.start()
+                .withEndAction { place(view, false) }.start()
         }
+    }
+
+    /** What [reveal] ends in, at once; whatever it was still doing stops. */
+    fun place(view: View, visible: Boolean) {
+        settle(view)
+        view.translationY = 0f
+        view.setTag(REVEAL_TAG, visible)
+        view.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
     /** A key or button that gives a little under the finger. */

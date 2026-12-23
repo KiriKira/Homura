@@ -1548,7 +1548,7 @@ class Smoke:
         screenshot_errors: list[str] = []
         for image in result.get("screenshots", []):
             name = image.get("name", "")
-            if not re.fullmatch(r"settings-(top|middle|bottom|part-\d{2})|records-(all|incoming|outgoing)|logs", name):
+            if not re.fullmatch(r"settings-(top|middle|bottom|part-\d{2})|records-(all|incoming|outgoing|messages)|logs", name):
                 continue
             pulled = self.command(["exec-out", "run-as", self.package, "cat", f"files/ui-group4/{name}.png"],
                                   binary=True, timeout=ADB_TIMEOUT_SECONDS,
@@ -1559,7 +1559,7 @@ class Smoke:
                 (evidence / f"{name}.png").write_bytes(pulled.stdout)
 
         expected_images = {"settings-top", "settings-middle", "settings-bottom", "records-all",
-                           "records-incoming", "records-outgoing", "logs"}
+                           "records-incoming", "records-outgoing", "records-messages", "logs"}
         saved_images = {image.get("name") for image in result.get("screenshots", [])}
         missing_images = sorted(expected_images - saved_images)
         report_status = result.get("status")

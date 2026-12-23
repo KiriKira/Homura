@@ -206,6 +206,37 @@ class GatewayPagesTest {
     }
 
     @Test
+    fun theSameDayOfAnotherYearIsAnotherDay() {
+        val year = java.util.Calendar.getInstance().apply { add(java.util.Calendar.DAY_OF_YEAR, -10) }
+        CallLogStore.addEntry(app, CallLogEntry("IN", "10001", year.timeInMillis, 5))
+        year.add(java.util.Calendar.YEAR, -1)
+        CallLogStore.addEntry(app, CallLogEntry("IN", "10002", year.timeInMillis, 5))
+        open { activity ->
+            activity.tab(R.id.navTraffic)
+            val headers = texts(activity.findViewById(R.id.tabTraffic)).filter { it.endsWith("日") }
+            assertEquals("$headers", 2, headers.distinct().size)
+            assertTrue("$headers", headers.any { it.startsWith("${year.get(java.util.Calendar.YEAR)} 年") })
+        }
+    }
+
+    @Test
+    fun anUnreachableServerIsSaidOnceAndOnTheCard() {
+        pair()
+        app.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit().putBoolean("autoconnect", true).putBoolean("background_opted_in", true)
+            .putBoolean("background_service_running", true).putInt("background_service_pid", android.os.Process.myPid())
+            .putString("background_connection_label", "Retrying").putString("background_issue", "Control sync failed; retrying in 30s").commit()
+        open { activity ->
+            app.getSharedPreferences("gateway", Context.MODE_PRIVATE).edit().putBoolean("background_service_running", true)
+                .putInt("background_service_pid", android.os.Process.myPid())
+                .putString("background_connection_label", "Retrying").putString("background_issue", "Control sync failed; retrying in 30s").commit()
+            MainActivity::class.java.getDeclaredMethod("refreshBackgroundStatus").apply { isAccessible = true }.invoke(activity)
+            val home = texts(activity.findViewById(R.id.tabHome))
+            assertTrue("$home", "无法连接服务器" in home)
+            assertFalse("$home", home.any { it.startsWith("控制服务器同步暂时失败") })
+        }
+    }
+
+    @Test
     fun aRefreshKeepsTheRowsOnScreen() = open { activity ->
         activity.tab(R.id.navSettings)
         activity.tap(R.id.settingsBackground)
